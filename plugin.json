@@ -1,8 +1,8 @@
 {
   "name": "context-monitor",
   "displayName": "Context, Memory & Auto-Split Hub",
-  "version": "3.0.0",
-  "description": "100% offline Rust-powered context window & performance monitor, lossless auto-split session rollover, SQLite FTS5 long-term memory bank, and multi-tier local cache hub.",
+  "version": "3.3.0",
+  "description": "100% offline Rust-powered Gemini Token Saver, context window & performance monitor, lossless auto-split session rollover, SQLite FTS5 long-term memory bank, and multi-tier local cache hub.",
   "author": {
     "name": "FLYEMOON",
     "url": "https://github.com/FLYEMOON"
@@ -11,8 +11,8 @@
   "repository": "https://github.com/FLYEMOON/context-monitor",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "打开上下文监控面板查看窗口占用、自动拆分水位与本地记忆缓存状态",
-    "整理当前进度并安全压缩拆分交接到新的延续会话",
-    "检索当前项目的本地历史记忆并审计 Top 12 上下文消耗"
+    "打开上下文监控面板查看 Gemini Token 节流统计、窗口占用与本地记忆缓存状态",
+    "切换 Token 节流档位（均衡省流 / 极限省流）并诊断当前会话 Token 浪费点",
+    "整理当前进度并安全压缩拆分交接到新的延续会话"
   ]
 }

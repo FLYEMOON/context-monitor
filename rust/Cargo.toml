@@ -1,8 +1,8 @@
 [package]
 name = "context-monitor"
-version = "3.0.0"
+version = "3.3.0"
 edition = "2021"
-description = "100% offline Rust-powered context monitor, SQLite FTS5 memory bank, and lossless session auto-split hub for Antigravity"
+description = "100% offline Rust-powered Gemini Token Saver, context window & performance monitor, lossless auto-split session rollover, SQLite FTS5 long-term memory bank, and multi-tier local cache hub for Antigravity"
 license = "MIT"
 repository = "https://github.com/FLYEMOON/context-monitor"
 

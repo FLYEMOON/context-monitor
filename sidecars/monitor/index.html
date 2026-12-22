@@ -95,10 +95,22 @@
         </div>
 
         <div class="quick-action-bar">
-          <span id="autoGuardChip" class="guard-chip">自动守护: 开启 (≥80%)</span>
+          <span id="autoGuardChip" class="guard-chip">⚡ 全自动托管已开启</span>
           <div class="quick-btn-group">
-            <button id="quickExtractBtn" class="btn btn-soft" type="button" title="从当前会话轨迹离线提炼关键目标与改动文件存入本地记忆库">🧠 提炼本会话记忆</button>
-            <button id="quickCompactBtn" class="btn btn-primary" type="button" title="归档压缩前记忆快照，生成高保真无损胶囊并创建延续会话">⚡ 无损压缩续接</button>
+            <div class="auto-action-pill" id="autoExtractPill" title="回合结束或高水位时自动提炼并归并本会话关键记忆；点击开关可启停，点击「立即」可手动马上提炼">
+              <label class="auto-pill-toggle">
+                <input id="quickAutoExtractToggle" type="checkbox" checked />
+                <span>🧠 自动提炼记忆</span>
+              </label>
+              <button id="quickExtractBtn" class="auto-pill-run" type="button" title="立即手动提炼一次当前会话记忆">立即</button>
+            </div>
+            <div class="auto-action-pill auto-action-primary" id="autoCompactPill" title="触达阈值且无活跃子代理时全自动无损压缩并创建延续会话；点击开关可启停，点击「立即」可马上续接">
+              <label class="auto-pill-toggle">
+                <input id="quickAutoCompactToggle" type="checkbox" checked />
+                <span>⚡ 自动无损续接</span>
+              </label>
+              <button id="quickCompactBtn" class="auto-pill-run" type="button" title="立即手动执行一次无损压缩续接">立即</button>
+            </div>
           </div>
         </div>
         <div id="rolloverResultBox" class="rollover-result" hidden></div>
@@ -135,21 +147,115 @@
         </div>
       </section>
 
-      <!-- Card 3: Auto-Split, Compaction, Local Memory & Local Cache Hub -->
+      <!-- Card 3: Token Saver, Auto-Split, Local Memory & Local Cache Hub -->
       <section class="card">
         <div class="card-header">
-          <h2 class="card-title">自动压缩拆分 · 本地记忆 · 本地缓存</h2>
-          <span id="hubHeaderMeta" class="header-meta">SQLite FTS5 + WAL 离线引擎</span>
+          <h2 class="card-title">Gemini Token 节流 · 自动拆分 · 记忆缓存</h2>
+          <span id="hubHeaderMeta" class="header-meta">Rust 离线节流与 FTS5 引擎</span>
         </div>
 
-        <div class="segmented-tabs" role="tablist">
-          <button class="seg-tab hub-tab active" data-hub="compact" type="button">自动压缩与拆分</button>
-          <button id="hubMemTabBtn" class="seg-tab hub-tab" data-hub="memory" type="button">本地记忆库 (0)</button>
-          <button id="hubCacheTabBtn" class="seg-tab hub-tab" data-hub="cache" type="button">本地缓存加速</button>
+        <div class="segmented-tabs tabs-4" role="tablist">
+          <button id="hubSaverTabBtn" class="seg-tab hub-tab active" data-hub="saver" role="tab" aria-selected="true" type="button">⚡ Token 节流</button>
+          <button class="seg-tab hub-tab" data-hub="compact" role="tab" aria-selected="false" type="button">压缩拆分</button>
+          <button id="hubMemTabBtn" class="seg-tab hub-tab" data-hub="memory" role="tab" aria-selected="false" type="button">记忆 (0)</button>
+          <button id="hubCacheTabBtn" class="seg-tab hub-tab" data-hub="cache" role="tab" aria-selected="false" type="button">缓存加速</button>
+        </div>
+
+        <!-- Hub Tab 0: Gemini Token Saver -->
+        <div id="hubPanelSaver" class="hub-panel">
+          <div class="perf-grid" style="margin-bottom:10px">
+            <div class="perf-box">
+              <span class="mini-label">累计直省 Token</span>
+              <div class="perf-main"><strong id="tsDirectSaved">0</strong></div>
+              <span id="tsTodaySub" class="perf-sub">今日 0 · 本会话 0</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">估算复利总省</span>
+              <div class="perf-main"><strong id="tsCompoundSaved">0</strong></div>
+              <span id="tsSavedUsd" class="perf-sub">约省 $0.000 (按4轮复用)</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">优化拦截次数</span>
+              <div class="perf-main"><strong id="tsEventsCount">0</strong></div>
+              <span id="tsAvgRatio" class="perf-sub">平均压缩率 0.0%</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">当前节流档位</span>
+              <div class="perf-main"><strong id="tsProfileLabel">均衡省流</strong></div>
+              <span id="tsProfileHint" class="perf-sub">300K 水位 · 兼顾连贯性与成本</span>
+            </div>
+          </div>
+
+          <div class="profile-pills" role="group" aria-label="Token 节流档位">
+            <button type="button" class="profile-pill" data-saver-profile="off">关闭节流</button>
+            <button type="button" class="profile-pill active" data-saver-profile="balanced">⚡ 均衡省流 (推荐)</button>
+            <button type="button" class="profile-pill" data-saver-profile="aggressive">🔥 极限省流</button>
+          </div>
+
+          <div id="saverStaleBanner" class="alert-banner alert-warn" style="margin-bottom:8px" hidden>
+            <span class="alert-dot"></span>
+            <div id="saverStaleText" class="alert-text">检测到监控面板仍连接着旧版后台进程，请点击右上角 <b>↻</b> 刷新或重载插件以启用最新功能。</div>
+          </div>
+
+          <div class="setting-list" style="margin-top:8px">
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">命令与工具输出语义压缩</div>
+                <div class="setting-desc">原生 PostToolUse 零额外进程折叠 cargo/git/JSON/目录/搜索/日志，100% 保留报错并指向原文</div>
+              </div>
+              <div class="setting-controls">
+                <label class="inline-check switch-pill" title="启用命令与工具输出语义压缩">
+                  <input id="cfgCompressOutput" type="checkbox" class="toggle-input" checked />
+                  <span>压缩</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">重复文件读取去重 & 大文件首屏限行</div>
+                <div class="setting-desc">未改文件重复读取直接折叠；无界读大文件自动限行并附行号索引（前 <span id="cfgMaxReadLabel" class="mono-accent">350</span> 行）</div>
+              </div>
+              <div class="setting-controls">
+                <label class="inline-check" title="无界大文件首屏自动限行并附结构索引">
+                  <input id="cfgCapLargeRead" type="checkbox" checked />
+                  <span>首屏限行</span>
+                </label>
+                <label class="inline-check switch-pill" title="启用重复文件读取去重">
+                  <input id="cfgDedupReads" type="checkbox" class="toggle-input" checked />
+                  <span>去重</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <div class="setting-title">精准记忆门控 & KV-Cache 友好省流提示</div>
+                <div class="setting-desc">拦截无关跨项目陈旧快照；首轮注入静态 ~60 tok 精简规则减少往返与复述</div>
+              </div>
+              <div class="setting-controls">
+                <label class="inline-check" title="SessionStart 注入极简静态省流提示">
+                  <input id="cfgEfficiencyPrompt" type="checkbox" checked />
+                  <span>行为约束</span>
+                </label>
+                <label class="inline-check switch-pill" title="启用严格记忆门控">
+                  <input id="cfgStrictMemGate" type="checkbox" class="toggle-input" checked />
+                  <span>门控</span>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div id="tokenDiagBox" style="margin-top:10px"></div>
+          <div id="tokenSavingsList" class="rank-list" style="margin-top:8px"></div>
+
+          <div class="compact-action-row" style="margin-top:8px">
+            <button id="resetSavingsBtn" class="btn btn-soft btn-xs" type="button">🧹 重置节流统计账本</button>
+          </div>
         </div>
 
         <!-- Hub Tab 1: Unified Auto-Split & Compaction -->
-        <div id="hubPanelCompact" class="hub-panel">
+        <div id="hubPanelCompact" class="hub-panel" hidden>
           <div class="setting-list">
             <label class="setting-row">
               <div>
@@ -161,20 +267,20 @@
 
             <div class="setting-row">
               <div style="flex:1">
-                <div class="setting-title">主会话触发水位：<span id="cfgSplitTokLabel" class="mono-accent">200K</span> <small id="cfgWarnTokHint" class="text-muted">(预警 150K · 约 20% 预算)</small></div>
-                <input id="cfgSplitTokSlider" type="range" min="100000" max="960000" step="20000" value="200000" class="range-slider" />
+                <div class="setting-title">主会话触发水位：<span id="cfgSplitTokLabel" class="mono-accent">300K</span> <small id="cfgWarnTokHint" class="text-muted">(预警 225K · 约 30% 预算)</small></div>
+                <input id="cfgSplitTokSlider" type="range" min="100000" max="960000" step="20000" value="300000" class="range-slider" />
               </div>
             </div>
 
             <div class="setting-row">
               <div>
                 <div class="setting-title">高水位执行策略</div>
-                <div class="setting-desc">精细交接模式支持「最后 1–2 步收尾豁免」并融合本地长期记忆</div>
+                <div class="setting-desc">智能体优先精细交接，未拆时自动兜底无损续接；已拆会话自动静默零刷屏</div>
               </div>
               <select id="cfgCompactMode" class="mini-select">
-                <option value="agent_handoff">智能体精细交接拆分 (推荐)</option>
-                <option value="auto_rollover">空闲全自动无损胶囊续接</option>
-                <option value="checkpoint_and_prompt">仅存记忆快照 + 预警提示</option>
+                <option value="agent_handoff" selected>智能体精细交接 + 自动兜底 (默认推荐)</option>
+                <option value="auto_rollover">全自动无损胶囊续接 (立即强拆)</option>
+                <option value="checkpoint_and_prompt">仅存记忆快照 + 提醒</option>
               </select>
             </div>
 
@@ -186,12 +292,14 @@
               <div class="quick-btn-group">
                 <select id="cfgSplitFullMB" class="mini-select" title="完整轨迹 transcript_full.jsonl 拆分体积阈值">
                   <option value="3">轨迹 3.0 MB</option>
-                  <option value="5" selected>轨迹 5.0 MB</option>
-                  <option value="8">轨迹 8.0 MB</option>
+                  <option value="5">轨迹 5.0 MB</option>
+                  <option value="8" selected>轨迹 8.0 MB</option>
                   <option value="12">轨迹 12.0 MB</option>
                 </select>
                 <select id="cfgSubSplitTok" class="mini-select" title="子代理高水位收敛通知阈值">
+                  <option value="160000">子代理 160K</option>
                   <option value="180000">子代理 180K</option>
+                  <option value="200000">子代理 200K</option>
                   <option value="240000" selected>子代理 240K</option>
                   <option value="320000">子代理 320K</option>
                   <option value="480000">子代理 480K</option>
@@ -200,22 +308,22 @@
               </div>
             </div>
 
-            <label class="setting-row">
-              <div>
+            <div class="setting-row">
+              <div class="setting-info">
                 <div class="setting-title">活跃子代理防冲突锁 & 续接后归档旧会话</div>
                 <div class="setting-desc">有子代理运行中时禁止并发拆分；勾选右侧可在续接后自动归档旧会话</div>
               </div>
-              <div class="quick-btn-group">
+              <div class="setting-controls">
                 <label class="inline-check" title="子代理运行中时阻止并发拆分">
                   <input id="cfgBlockSubagents" type="checkbox" checked />
-                  <span style="font-size:11px">子代理锁</span>
+                  <span>子代理锁</span>
                 </label>
                 <label class="inline-check" title="创建延续会话后自动归档旧会话">
                   <input id="cfgArchiveOld" type="checkbox" />
-                  <span style="font-size:11px">归档旧会话</span>
+                  <span>归档旧会话</span>
                 </label>
               </div>
-            </label>
+            </div>
           </div>
 
           <div class="compact-action-row">
@@ -237,7 +345,7 @@
               </label>
               <label class="inline-check">
                 <input id="cfgAutoInject" type="checkbox" checked />
-                <span>新会话自动召回 (≤800 tok)</span>
+                <span id="cfgAutoInjectLabel">新会话自动召回 (≤450 tok)</span>
               </label>
             </div>
             <button id="pruneMemBtn" class="btn btn-soft btn-xs" type="button" title="清理超期且零召回的未置顶自动快照，保留置顶与手动记忆">🧹 清理陈旧快照</button>
@@ -272,6 +380,7 @@
                 <option value="milestone">阶段沉淀 (milestone)</option>
               </select>
               <select id="memTargetScope" class="mini-select">
+                <option value="keep" hidden>保持原属工作区</option>
                 <option value="current">绑定当前工作区</option>
                 <option value="global">全局通用 (Global)</option>
               </select>
@@ -324,6 +433,15 @@
 
           <div id="cacheNsList" class="rank-list" style="margin-bottom:10px"></div>
 
+          <div class="mem-toolbar" style="margin-bottom:6px">
+            <input id="mapDirInput" type="text" class="form-input" style="flex:1" placeholder="扫描目录（默认当前工作区，global 会话可手动粘贴路径）" />
+          </div>
+          <div class="mem-toolbar" style="margin-bottom:8px">
+            <input id="mapQueryInput" type="search" class="form-input" style="flex:1" placeholder="工作区符号地图速查（函数/结构体/文件名，留空看总览）…" />
+            <button id="runMapBtn" class="btn btn-soft" type="button">🗺️ 符号地图</button>
+          </div>
+          <div id="symbolMapBox" class="capsule-preview" style="margin-bottom:10px" hidden></div>
+
           <div class="compact-action-row">
             <button id="pruneCacheBtn" class="btn btn-soft" type="button">🧹 清理过期与超限项</button>
             <button id="clearCacheBtn" class="btn btn-danger-soft" type="button">🗑️ 清空并重建本地缓存</button>
@@ -348,7 +466,7 @@
         </div>
 
         <div class="chart-container" id="chartContainer">
-          <svg id="trajectorySvg" class="trajectory-svg" viewBox="0 0 640 210" preserveAspectRatio="none"></svg>
+          <svg id="trajectorySvg" class="trajectory-svg" viewBox="0 0 640 210"></svg>
           <div id="chartTooltip" class="chart-tooltip" hidden></div>
         </div>
 

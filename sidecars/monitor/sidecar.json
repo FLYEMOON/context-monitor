@@ -1,5 +1,5 @@
 {
-  "command": "../../scripts/context-monitor.exe",
+  "command": "../../bin/context-monitor.exe",
   "args": [],
   "restart_policy": "always",
   "display_name": "上下文监控",

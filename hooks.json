@@ -3,21 +3,45 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "./scripts/context-monitor.exe --hook SessionStart",
+        "command": ".\\bin\\context-monitor.exe --hook SessionStart",
         "timeout": 5
       }
     ],
     "PreInvocation": [
       {
         "type": "command",
-        "command": "./scripts/context-monitor.exe --hook PreInvocation",
+        "command": ".\\bin\\context-monitor.exe --hook PreInvocation",
         "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".\\bin\\context-monitor.exe --hook PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|read_file|write_file|edit_file|replace_file_content|multi_replace_file_content|search_web|call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": ".\\bin\\context-monitor.exe --hook PostToolUse",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [
       {
         "type": "command",
-        "command": "./scripts/context-monitor.exe --hook Stop",
+        "command": ".\\bin\\context-monitor.exe --hook Stop",
         "timeout": 8
       }
     ]

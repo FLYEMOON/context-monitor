@@ -1,11 +1,14 @@
 use crate::proto::{
-    as_array, decode_proto_lenient, dur_to_sec, extract_step_error, extract_user_input,
-    parse_step132_head_fast,
+    as_array, decode_gen_metadata_fast, decode_proto_lenient, extract_json_string_field_lenient,
+    extract_step_error, extract_user_input, parse_step132_head_fast,
 };
 use crate::storage::{
-    cache_get, cache_set, estimate_tokens_simple, get_local_cache_stats, get_memory_summary_stats,
-    load_monitor_config, normalize_workspace_key, resolve_gemini_home, stat_size_mtime,
+    cache_get_with_cfg, cache_set_with_cfg, estimate_tokens_simple,
+    find_existing_compaction_target, get_local_cache_stats_with_cfg, get_memory_summary_stats,
+    get_token_savings_stats_with_cfg, load_monitor_config, normalize_workspace_key,
+    resolve_gemini_home, stat_size_mtime,
 };
+use crate::token_saver::build_token_diagnostics;
 use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -14,9 +17,24 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const UNIFIED_MODEL_BUDGET_TOKENS: u64 = 1_000_000;
+
+type ConvListCacheSlot = Option<(Instant, usize, String, Vec<ConversationListItem>)>;
+
+static FOOTPRINT_CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, Footprint)>>> = OnceLock::new();
+static CONV_LIST_CACHE: OnceLock<Mutex<ConvListCacheSlot>> = OnceLock::new();
+
+pub fn resolve_model_budget_tokens(model_id: &str, model_label: &str) -> u64 {
+    let m = format!("{model_id} {model_label}").to_ascii_lowercase();
+    if m.contains("claude") || m.contains("sonnet") || m.contains("opus") || m.contains("haiku") {
+        200_000
+    } else {
+        UNIFIED_MODEL_BUDGET_TOKENS
+    }
+}
 
 pub fn find_app_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -108,6 +126,18 @@ pub fn get_conversation_summary_meta(app_data: &Path, conv_id: &str) -> Option<S
 
 pub fn list_local_conversations(limit: usize, include_id: &str) -> Vec<ConversationListItem> {
     let lim = limit.clamp(1, 80);
+    let cache_cell = CONV_LIST_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache_cell.lock() {
+        if let Some((ts, cached_lim, cached_inc, cached_items)) = guard.as_ref() {
+            if ts.elapsed() < Duration::from_millis(2500)
+                && *cached_lim == lim
+                && cached_inc == include_id
+            {
+                return cached_items.clone();
+            }
+        }
+    }
+
     let app_dirs = find_app_data_dirs();
     let mut items = Vec::new();
     let mut seen = HashSet::new();
@@ -170,6 +200,9 @@ pub fn list_local_conversations(limit: usize, include_id: &str) -> Vec<Conversat
         }
     }
 
+    // Merge-sort globally across all app_data_dirs by last_modified DESC before truncating
+    items.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+
     if !include_id.is_empty() && is_valid_conv_id(include_id) {
         if let Some(pos) = items.iter().position(|x| x.conversation_id == include_id) {
             if pos >= lim {
@@ -216,6 +249,9 @@ pub fn list_local_conversations(limit: usize, include_id: &str) -> Vec<Conversat
     }
 
     items.truncate(lim);
+    if let Ok(mut guard) = cache_cell.lock() {
+        *guard = Some((Instant::now(), lim, include_id.to_string(), items.clone()));
+    }
     items
 }
 
@@ -363,12 +399,16 @@ pub fn clean_snippet(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn summarize_tool_args(tool_name: &str, raw_json: &str) -> String {
+fn summarize_tool_args(tool_name: &str, raw_json: &str, extracted_path: &str) -> String {
+    if !extracted_path.is_empty() {
+        return clean_snippet(&extracted_path.replace('\\', "/"), 54);
+    }
     if raw_json.trim().is_empty() {
         return tool_name.to_string();
     }
+    let keys = ["Path", "path", "TargetFile", "AbsolutePath", "toolSummary", "focus", "CommandLine", "query", "cwd"];
     if let Ok(obj) = serde_json::from_str::<Value>(raw_json) {
-        for key in ["Path", "path", "toolSummary", "focus", "CommandLine", "query", "cwd"] {
+        for key in keys {
             if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
                 if !s.is_empty() {
                     let norm = s.replace('\\', "/");
@@ -376,10 +416,13 @@ fn summarize_tool_args(tool_name: &str, raw_json: &str) -> String {
                 }
             }
         }
+    } else if let Some(s) = extract_json_string_field_lenient(raw_json, &keys) {
+        return clean_snippet(&s.replace('\\', "/"), 54);
     }
     clean_snippet(raw_json, 48)
 }
 
+#[derive(Clone)]
 struct Footprint {
     builtin_tools_tokens: i64,
     skills_tokens: i64,
@@ -395,6 +438,15 @@ struct Footprint {
 }
 
 fn measure_system_footprint(app_data: &Path) -> Footprint {
+    let cache = FOOTPRINT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, fp)) = guard.get(app_data) {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return fp.clone();
+            }
+        }
+    }
+
     let cfg_plugins = resolve_gemini_home().join("config").join("plugins");
     let mut enabled_plugins = Vec::new();
     let mut rules_files = Vec::new();
@@ -452,6 +504,19 @@ fn measure_system_footprint(app_data: &Path) -> Footprint {
         }
     }
 
+    // Also count user standalone skills in ~/.agents/skills/*/SKILL.md
+    if let Ok(home) = env::var("USERPROFILE").or_else(|_| env::var("HOME")) {
+        let user_skills = PathBuf::from(home).join(".agents").join("skills");
+        if let Ok(entries) = fs::read_dir(&user_skills) {
+            for e in entries.flatten() {
+                if e.path().join("SKILL.md").is_file() {
+                    skills_count += 1;
+                    skills_tokens += 95;
+                }
+            }
+        }
+    }
+
     let builtin_skills = app_data.join("builtin").join("skills");
     if let Ok(entries) = fs::read_dir(&builtin_skills) {
         for e in entries.flatten() {
@@ -479,7 +544,7 @@ fn measure_system_footprint(app_data: &Path) -> Footprint {
 
     let mcp_tokens = (mcp_lazy_count as i64) * 11;
     let plugins_tokens = 280 + (enabled_plugins.len() as i64) * 48;
-    Footprint {
+    let fp = Footprint {
         builtin_tools_tokens: 6050,
         skills_tokens,
         skills_count,
@@ -491,7 +556,11 @@ fn measure_system_footprint(app_data: &Path) -> Footprint {
         rules_files,
         plugins_tokens,
         enabled_plugins,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(app_data.to_path_buf(), (Instant::now(), fp.clone()));
     }
+    fp
 }
 
 #[derive(Default, Clone)]
@@ -512,6 +581,36 @@ struct ConsumerItem {
     detail: String,
     tokens: i64,
     bytes: u64,
+}
+
+/// Lightweight ETag probe (fs metadata only, zero SQLite deserialization) for fast 304/unchanged checks.
+pub fn probe_conversation_fast_etag(requested_id: &str) -> Option<(String, String)> {
+    let mut target_id = if !requested_id.is_empty() && is_valid_conv_id(requested_id) {
+        requested_id.to_string()
+    } else {
+        String::new()
+    };
+    if target_id.is_empty() {
+        let recent = list_local_conversations(10, "");
+        if let Some(m) = recent.iter().find(|c| !c.is_subagent).or_else(|| recent.first()) {
+            target_id = m.conversation_id.clone();
+        }
+    }
+    if target_id.is_empty() {
+        return None;
+    }
+    let files = locate_conversation_files(&target_id)?;
+    let db_stat = stat_size_mtime(&files.db_path).unwrap_or((0, 0));
+    let wal_stat = stat_size_mtime(&files.wal_path).unwrap_or((0, 0));
+    let tr_bytes = stat_size_mtime(&files.transcript_path).map(|x| x.0).unwrap_or(0);
+    let sum_mtime = stat_size_mtime(&files.app_data.join("conversation_summaries.db"))
+        .map(|x| x.1)
+        .unwrap_or(0);
+    let etag = format!(
+        "v7|{target_id}|db:{}:{}|wal:{}:{}|tr:{tr_bytes}|sm:{sum_mtime}",
+        db_stat.0, db_stat.1, wal_stat.0, wal_stat.1
+    );
+    Some((target_id, etag))
 }
 
 pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
@@ -540,42 +639,25 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
     let wal_stat = stat_size_mtime(&files.wal_path);
     let tr_stat = stat_size_mtime(&files.transcript_path);
     let full_tr_stat = stat_size_mtime(&files.full_transcript_path);
+    let sum_mtime = stat_size_mtime(&files.app_data.join("conversation_summaries.db"))
+        .map(|x| x.1)
+        .unwrap_or(0);
 
     let db_bytes = db_stat.map(|x| x.0).unwrap_or(0);
     let wal_bytes = wal_stat.map(|x| x.0).unwrap_or(0);
     let tr_bytes = tr_stat.map(|x| x.0).unwrap_or(0);
     let full_tr_bytes = full_tr_stat.map(|x| x.0).unwrap_or(0);
 
-    // Inspect DB header counts for stable content ETag
-    let mut etag = format!(
-        "v6|{}|db:{}:{}|wal:{}:{}|tr:{}",
-        target_id,
+    // Include db/wal size+mtime + summaries mtime so in-place step UPDATEs (RUNNING -> DONE) always invalidate cache
+    let etag = format!(
+        "v7|{target_id}|db:{}:{}|wal:{}:{}|tr:{tr_bytes}|sm:{sum_mtime}",
         db_bytes,
         db_stat.map(|x| x.1).unwrap_or(0),
         wal_bytes,
         wal_stat.map(|x| x.1).unwrap_or(0),
-        tr_bytes
     );
 
-    if let Ok(conn) = Connection::open_with_flags(
-        &files.db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        let _ = conn.busy_timeout(Duration::from_millis(300));
-        let sc: (i64, i64) = conn
-            .query_row("SELECT COUNT(*), COALESCE(MAX(idx),0) FROM steps", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap_or((0, 0));
-        let gc: (i64, i64) = conn
-            .query_row("SELECT COUNT(*), COALESCE(MAX(idx),0) FROM gen_metadata", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap_or((0, 0));
-        etag = format!("v6|{target_id}|s:{}:{}|g:{}:{}", sc.0, sc.1, gc.0, gc.1);
-    }
-
-    if let Some(mut cached) = cache_get("snapshot_rs", &target_id, &etag, true) {
+    if let Some(mut cached) = cache_get_with_cfg(&cfg, "snapshot_rs", &target_id, &etag, false) {
         let ws_key = normalize_workspace_key(
             cached.get("workspaceUris").and_then(|v| v.as_str()).unwrap_or(""),
         );
@@ -585,10 +667,32 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
             audit.insert("transcriptBytes".to_string(), json!(tr_bytes));
             audit.insert("fullTranscriptBytes".to_string(), json!(full_tr_bytes));
         }
+        // Recompute alert thresholds dynamically against latest MonitorConfig
+        let is_sub = cached.get("isSubagent").and_then(|v| v.as_bool()).unwrap_or(false);
+        let used_tok = cached.pointer("/window/usedTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let usage_pct = cached.pointer("/window/usagePct").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let remaining = cached.pointer("/window/remainingTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let split_lim = if is_sub { cfg.subagent_split_tokens } else { cfg.split_tokens };
+        let warn_lim = if is_sub { cfg.subagent_warn_tokens } else { cfg.warn_tokens };
+        let (al, sb, at) = if used_tok >= split_lim {
+            ("critical", "建议拆分", format!("当前窗口已达 {:.1}%，已跨过自动拆分阈值，建议立即压缩或续接新会话。", usage_pct))
+        } else if used_tok >= warn_lim {
+            ("warn", "负载预警", format!("当前窗口占用 {:.1}%，接近自动拆分水位，建议精简读取范围或择机 /compact。", usage_pct))
+        } else {
+            ("healthy", "运行健康", format!("当前窗口空间充足（剩余 {:.1}K 可用），Prompt 缓存与固定扩展开销处于健康区间。", remaining as f64 / 1000.0))
+        };
+        if let Some(w) = cached.get_mut("window").and_then(|v| v.as_object_mut()) {
+            w.insert("alertLevel".to_string(), json!(al));
+            w.insert("statusBadge".to_string(), json!(sb));
+            w.insert("alertText".to_string(), json!(at));
+        }
         cached["workspaceKey"] = json!(ws_key);
         cached["config"] = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
         cached["memorySummary"] = get_memory_summary_stats(&ws_key);
-        cached["cacheStats"] = get_local_cache_stats();
+        cached["cacheStats"] = get_local_cache_stats_with_cfg(&cfg);
+        cached["tokenSavings"] = get_token_savings_stats_with_cfg(&cfg, &target_id);
+        cached["tokenDiagnostics"] = build_token_diagnostics(&cached, &cfg);
+        cached["rolloverState"] = build_rollover_state_json(&target_id);
         return cached;
     }
 
@@ -638,12 +742,14 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
     let mut stream_sec_sum = 0.0f64;
     let mut stream_tok_sum = 0u64;
     let mut compaction_steps = 0u64;
+    let mut db_read_ok = db_bytes == 0;
 
     if db_bytes > 0 {
         if let Ok(conn) = Connection::open_with_flags(
             &files.db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         ) {
+            db_read_ok = true;
             let _ = conn.busy_timeout(Duration::from_millis(400));
 
             if let Ok(tid) = conn.query_row(
@@ -675,7 +781,7 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
                 }
             }
 
-            // Scan gen_metadata
+            // Scan gen_metadata using zero-Value-tree streaming parser
             let mut prev_prompt = 0u64;
             if let Ok(mut stmt) =
                 conn.prepare("SELECT idx, data FROM gen_metadata ORDER BY idx ASC")
@@ -685,40 +791,34 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
                 }) {
                     for row in rows.flatten() {
                         let (_gm_idx, blob) = row;
-                        let root = decode_proto_lenient(&blob, 3, false);
-                        let Some(d) = root.get("1") else { continue };
-                        let u = d.get("4").unwrap_or(&Value::Null);
+                        let gm = decode_gen_metadata_fast(&blob, &target_id);
+                        if !gm.has_root {
+                            continue;
+                        }
 
-                        let uncached_in = u.get("2").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let out_tok = u.get("3").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let cache_read = u.get("5").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let think_tok = u.get("9").and_then(|v| v.as_u64()).unwrap_or(0);
-                        let resp_tok = u
-                            .get("10")
-                            .and_then(|v| v.as_u64())
+                        let uncached_in = gm.uncached_input;
+                        let out_tok = gm.output_tokens;
+                        let cache_read = gm.cache_read;
+                        let think_tok = gm.thinking_tokens;
+                        let resp_tok = gm
+                            .response_tokens
                             .unwrap_or_else(|| out_tok.saturating_sub(think_tok));
                         let prompt_tok = uncached_in + cache_read;
                         let total_ctx = prompt_tok + out_tok;
 
-                        let model_id = d.get("19").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let model_label = format_model_name(&model_id, d.get("21").and_then(|v| v.as_str()));
-                        let ttft = dur_to_sec(d.get("11"));
-                        let stream = dur_to_sec(d.get("12"));
+                        let model_id = gm.model_id;
+                        let model_label = format_model_name(
+                            &model_id,
+                            if gm.model_label.is_empty() { None } else { Some(gm.model_label.as_str()) },
+                        );
+                        let ttft = gm.ttft_sec;
+                        let stream = gm.stream_sec;
 
-                        for kv in as_array(d.get("20")) {
-                            let k = kv.get("1").and_then(|v| v.as_str()).unwrap_or("");
-                            let v = kv.get("2").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            if v.is_empty() {
-                                continue;
-                            }
-                            if k == "parent_cascade_id" {
-                                if parent_conv_id.is_empty() {
-                                    parent_conv_id = v.to_string();
-                                }
-                                is_subagent = true;
-                            } else if k == "subagent_type" || (k == "root_cascade_id" && v != target_id) {
-                                is_subagent = true;
-                            }
+                        if !gm.parent_cascade_id.is_empty() && parent_conv_id.is_empty() {
+                            parent_conv_id = gm.parent_cascade_id;
+                        }
+                        if gm.is_subagent {
+                            is_subagent = true;
                         }
 
                         let turn_num = series.len() + 1;
@@ -961,7 +1061,7 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
                                             kind: "tool_args".to_string(),
                                             badge: "工具".to_string(),
                                             title: format!("工具调用参数 · {tool_name}"),
-                                            detail: summarize_tool_args(&tool_name, &fast.args_prefix),
+                                            detail: summarize_tool_args(&tool_name, &fast.args_prefix, &fast.extracted_path),
                                             tokens: arg_tok,
                                             bytes: arg_bytes,
                                         });
@@ -1025,7 +1125,7 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
         }
     }
 
-    let budget = UNIFIED_MODEL_BUDGET_TOKENS;
+    let budget = resolve_model_budget_tokens(&latest_model_id, &latest_model_label);
     let remaining = budget.saturating_sub(used_tokens);
     let usage_pct = (used_tokens as f64) * 100.0 / (budget as f64);
     let total_prompt_sum = total_uncached + total_cache_read;
@@ -1036,13 +1136,15 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
     };
     let compaction_count = (compactions.len() as u64).max(compaction_steps);
 
-    let (alert_level, status_badge, alert_text) = if used_tokens >= cfg.split_tokens {
+    let split_lim = if is_subagent { cfg.subagent_split_tokens } else { cfg.split_tokens };
+    let warn_lim = if is_subagent { cfg.subagent_warn_tokens } else { cfg.warn_tokens };
+    let (alert_level, status_badge, alert_text) = if used_tokens >= split_lim {
         (
             "critical",
             "建议拆分",
             format!("当前窗口已达 {:.1}%，已跨过自动拆分阈值，建议立即压缩或续接新会话。", usage_pct),
         )
-    } else if used_tokens >= cfg.warn_tokens {
+    } else if used_tokens >= warn_lim {
         (
             "warn",
             "负载预警",
@@ -1089,11 +1191,20 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
         + fp.rules_tokens
         + fp.plugins_tokens;
     let chat_tokens = (used_tokens as i64).saturating_sub(fixed_overhead).max(0);
-    let denom = used_tokens.max(1) as f64;
+    let denom = if used_tokens == 0 {
+        0.0
+    } else {
+        (used_tokens as i64).max(fixed_overhead).max(1) as f64
+    };
     let mk_item = |key: &str, zh: &str, en: &str, detail: String, color: &str, tok: i64| {
+        let pct = if denom > 0.0 {
+            (tok as f64) * 100.0 / denom
+        } else {
+            0.0
+        };
         json!({
             "key": key, "zh": zh, "en": en, "detail": detail,
-            "color": color, "tokens": tok, "pct": (tok as f64) * 100.0 / denom
+            "color": color, "tokens": tok, "pct": pct
         })
     };
     let breakdown_items = vec![
@@ -1107,7 +1218,7 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
         mk_item("plugins", "插件与市场目录", "Plugins", format!("{} 启用", fp.enabled_plugins.len()), "#EC4899", fp.plugins_tokens),
     ];
 
-    consumers.sort_by(|a, b| b.tokens.cmp(&a.tokens));
+    consumers.sort_by_key(|a| std::cmp::Reverse(a.tokens));
     let top_consumers: Vec<Value> = consumers
         .into_iter()
         .take(12)
@@ -1132,7 +1243,7 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
         .map(|(_, v)| v.arg_tokens + v.result_tokens)
         .sum::<i64>()
         .max(1);
-    tool_list.sort_by(|a, b| (b.1.arg_tokens + b.1.result_tokens).cmp(&(a.1.arg_tokens + a.1.result_tokens)));
+    tool_list.sort_by_key(|a| std::cmp::Reverse(a.1.arg_tokens + a.1.result_tokens));
     let tool_stats: Vec<Value> = tool_list
         .into_iter()
         .take(15)
@@ -1237,10 +1348,41 @@ pub fn collect_conversation_snapshot(requested_id: &str) -> Value {
         "workspaceKey": ws_key,
         "config": serde_json::to_value(&cfg).unwrap_or_else(|_| json!({})),
         "memorySummary": get_memory_summary_stats(&ws_key),
-        "cacheStats": get_local_cache_stats()
+        "cacheStats": get_local_cache_stats_with_cfg(&cfg),
+        "tokenSavings": get_token_savings_stats_with_cfg(&cfg, &target_id),
+        "rolloverState": build_rollover_state_json(&target_id)
     });
 
+    let diag = build_token_diagnostics(&snap, &cfg);
+    let mut snap = snap;
+    snap["tokenDiagnostics"] = diag;
+
     let compute_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    cache_set("snapshot_rs", &target_id, &snap, &etag, compute_ms);
+    if db_read_ok {
+        cache_set_with_cfg(&cfg, "snapshot_rs", &target_id, &snap, &etag, compute_ms);
+    }
     snap
+}
+
+fn build_rollover_state_json(conv_id: &str) -> Value {
+    let st = crate::compactor::load_hook_state(conv_id);
+    if let Some(ref tid) = st.split_to_conversation_id {
+        if !tid.is_empty() {
+            return json!({
+                "alreadySplit": true,
+                "newConversationId": tid,
+                "newTitle": st.split_to_title.unwrap_or_else(|| "延续会话".to_string()),
+                "splitAt": st.split_at.unwrap_or_default()
+            });
+        }
+    }
+    if let Some((tid, _)) = find_existing_compaction_target(conv_id) {
+        return json!({
+            "alreadySplit": true,
+            "newConversationId": tid,
+            "newTitle": "延续会话",
+            "splitAt": ""
+        });
+    }
+    json!({ "alreadySplit": false })
 }

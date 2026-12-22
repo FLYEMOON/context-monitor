@@ -20,7 +20,7 @@
     autoFollowHost: true,
     etag: '',
     snap: null,
-    activeHub: 'compact',
+    activeHub: 'saver',
     activeTab: 'top',
     manualTheme: null,
     lastConvFetch: 0,
@@ -32,6 +32,13 @@
     unchangedStreak: 0,
     pollTimer: null,
     pollInFlight: false,
+    pollSeq: 0,
+    pollAbort: null,
+    hubSeq: 0,
+    hubAbort: null,
+    rolloverInFlight: false,
+    editingOriginWsKey: '',
+    lastCapsuleMarkdown: '',
     domSigs: {},
   };
 
@@ -43,13 +50,43 @@
     el.innerHTML = html;
   }
 
-  async function apiGet(path) {
+  async function apiGet(path, signal = undefined) {
     const fn = window.sidecar?.fetch
       ? window.sidecar.fetch.bind(window.sidecar)
       : window.fetch.bind(window);
-    const res = await fn(path, { method: 'GET' });
+    const opts = signal ? { method: 'GET', signal } : { method: 'GET' };
+    const res = await fn(path, opts);
     if (!res.ok) throw new Error(`${path} -> HTTP ${res.status}`);
     return res.json();
+  }
+
+  async function copyToClipboard(text, okMsg, failMsg = '复制失败，请手动选中复制') {
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(okMsg);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;opacity:0';
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok) {
+        showToast(okMsg);
+        return true;
+      }
+    } catch (_) {}
+    showToast(failMsg);
+    return false;
+  }
+
+  function safeColor(color) {
+    return /^#[0-9a-fA-F]{3,8}$/.test(String(color || '')) ? color : '#6366F1';
   }
 
   async function apiPost(path, body = {}) {
@@ -103,7 +140,8 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
   function syncHostTheme() {
@@ -150,10 +188,11 @@
     const w = snap.window;
     $('modelPill').textContent = snap.modelLabel || '未知模型';
 
+    const isDanger = w.alertLevel === 'critical' || w.alertLevel === 'danger';
     const badge = $('windowStatusBadge');
     badge.textContent = w.statusBadge;
     badge.className = `status-badge ${
-      w.alertLevel === 'danger'
+      isDanger
         ? 'status-danger'
         : w.alertLevel === 'warn'
           ? 'status-warn'
@@ -165,7 +204,7 @@
     const ring = $('ringProgress');
     ring.style.strokeDasharray = `${dash.toFixed(1)} ${RING_CIRCUMFERENCE.toFixed(1)}`;
     ring.style.stroke =
-      w.alertLevel === 'danger'
+      isDanger
         ? 'url(#ringGradDanger)'
         : w.alertLevel === 'warn'
           ? 'url(#ringGradWarn)'
@@ -183,7 +222,7 @@
       .filter((it) => it.tokens > 0)
       .map((it) => {
         const segPct = Math.max(0.4, (it.tokens / denom) * 100);
-        return `<div class="stacked-seg" style="width:${segPct.toFixed(2)}%;background:${it.color}" title="${esc(it.zh)}: ${fmtK(it.tokens)}"></div>`;
+        return `<div class="stacked-seg" style="width:${segPct.toFixed(2)}%;background:${safeColor(it.color)}" title="${esc(it.zh)}: ${fmtK(it.tokens)}"></div>`;
       })
       .join('');
     setHtmlIfChanged('stackedBar', stackedHtml);
@@ -194,19 +233,47 @@
     $('costVal').textContent = `$${w.estimatedCostUsd.toFixed(2)}`;
 
     const alertEl = $('alertBanner');
-    alertEl.className = `alert-banner alert-${w.alertLevel}`;
+    alertEl.className = `alert-banner ${isDanger ? 'alert-danger' : `alert-${w.alertLevel}`}`;
     const htmlAlert = esc(w.alertText).replace(
-      /'\/compact'/g,
-      `<button type="button" class="compact-chip" data-copy="/compact" title="点击复制 /compact">'/compact'</button>`
+      /(?:&#39;|')?\/compact(?:&#39;|')?/g,
+      `<button type="button" class="compact-chip" data-copy="/compact" title="点击复制 /compact">/compact</button>`
     );
     setHtmlIfChanged('alertText', htmlAlert);
 
     if (snap.config) {
-      const splitK = Math.round((snap.config.splitTokens || 200000) / 1000);
-      const fullMB = ((snap.config.splitFullBytes || 5242880) / (1024 * 1024)).toFixed(1);
-      $('autoGuardChip').textContent = snap.config.autoCompactEnabled
-        ? `自动守护: 开启 (≥${splitK}K / ${fullMB}MB)`
-        : '自动守护: 已关闭';
+      const splitK = Math.round((snap.config.splitTokens || 300000) / 1000);
+      const profMap = { off: '关闭', balanced: '均衡省流', aggressive: '极限省流' };
+      const prof = profMap[snap.config.tokenSaverProfile] || '均衡省流';
+      const savedK = fmtK(snap.tokenSavings?.totalDirectSavedTokens || 0, 1);
+      const autoMemOn = Boolean(snap.config.autoMemoryExtract);
+      const autoSplitOn = Boolean(snap.config.autoCompactEnabled) && snap.config.autoCompactMode !== 'checkpoint_and_prompt';
+      $('autoGuardChip').textContent = snap.config.tokenSaverEnabled
+        ? `⚡ ${prof} (省 ${savedK}) · ${autoSplitOn ? `自动续接 ≥${splitK}K` : '手动续接'}`
+        : `自动托管: ${autoSplitOn ? `自动续接 ≥${splitK}K` : '已暂停'}`;
+
+      const activeEl = document.activeElement;
+      if ($('quickAutoExtractToggle') && activeEl !== $('quickAutoExtractToggle')) {
+        $('quickAutoExtractToggle').checked = autoMemOn;
+      }
+      if ($('autoExtractPill')) {
+        $('autoExtractPill').classList.toggle('is-off', !autoMemOn);
+      }
+      if ($('quickAutoCompactToggle') && activeEl !== $('quickAutoCompactToggle')) {
+        $('quickAutoCompactToggle').checked = autoSplitOn;
+      }
+      if ($('autoCompactPill')) {
+        $('autoCompactPill').classList.toggle('is-off', !autoSplitOn);
+      }
+    }
+
+    const rBox = $('rolloverResultBox');
+    if (rBox && snap.rolloverState?.alreadySplit && snap.rolloverState.newConversationId) {
+      rBox.hidden = false;
+      setHtmlIfChanged(
+        'rolloverResultBox',
+        `<span>✅ 已自动无损压缩续接至 <b>${esc(snap.rolloverState.newTitle || '延续会话')}</b></span>
+         <button type="button" class="btn btn-primary btn-xs" data-jump-conv="${esc(snap.rolloverState.newConversationId)}">打开新会话 ↗</button>`
+      );
     }
   }
 
@@ -214,7 +281,8 @@
     const p = snap.performance;
     const badge = $('perfBadge');
     badge.textContent = p.badge;
-    badge.className = `status-badge ${p.badge === '高延迟关注' ? 'status-warn' : 'status-perf'}`;
+    const slow = p.badge === '首字偏慢' || p.badge === '高延迟关注';
+    badge.className = `status-badge ${slow ? 'status-warn' : 'status-perf'}`;
 
     const e2e = Number(p.endToEndTokPerSec || p.overallTokPerSec || 0);
     $('speedVal').textContent = p.latestTokPerSec > 0 ? p.latestTokPerSec.toFixed(1) : '—';
@@ -230,10 +298,118 @@
     $('latestDurSub').textContent = `最近一轮 ${p.latestTurnSec.toFixed(2)}s · ${p.latestTurnTokens} tok`;
   }
 
+  function renderTokenSaverPanel(cfg, savings, diag, runtime = null) {
+    const activeEl = document.activeElement;
+    const isLegacyBackend = Boolean(cfg && cfg.tokenSaverProfile === undefined && !savings);
+    const isStaleBinary = Boolean((runtime && runtime.staleBinary) || (cfg && !isLegacyBackend && runtime === undefined));
+    if ($('saverStaleBanner')) {
+      $('saverStaleBanner').hidden = !isLegacyBackend && !isStaleBinary;
+      if ($('saverStaleText')) {
+        $('saverStaleText').innerHTML = isStaleBinary
+          ? `检测到后台监控进程仍运行旧版本${runtime?.version ? ` (<code>v${esc(runtime.version)}</code>)` : ''}，磁盘上的 <b>context-monitor.exe</b> 已更新；重新打开侧边栏或重载插件即可生效。`
+          : '检测到监控面板仍连接着旧版后台进程，请点击右上角 <b>↻</b> 刷新或重载插件以启用最新功能。';
+      }
+    }
+    if (cfg && !isLegacyBackend) {
+      const prof = cfg.tokenSaverEnabled ? (cfg.tokenSaverProfile || 'balanced') : 'off';
+      const splitK = Math.round((cfg.splitTokens || 300000) / 1000);
+      const profMeta = {
+        off: ['已关闭', '仅纯监控，不拦截压缩'],
+        balanced: ['均衡省流', `${splitK}K 水位 · ${splitK <= 200 ? '压在 200K 红线内' : '兼顾连贯性与成本'}`],
+        aggressive: ['极限省流', `${splitK}K 水位 · ${splitK <= 200 ? '压在 200K 红线内' : '极致压缩与限行'}`],
+      };
+      const [pName, pHint] = profMeta[prof] || profMeta.balanced;
+      if ($('tsProfileLabel')) $('tsProfileLabel').textContent = pName;
+      if ($('tsProfileHint')) $('tsProfileHint').textContent = pHint;
+      if ($('cfgMaxReadLabel')) $('cfgMaxReadLabel').textContent = String(cfg.maxReadLines || 350);
+
+      document.querySelectorAll('[data-saver-profile]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.saverProfile === prof);
+      });
+      if ($('cfgCompressOutput') && activeEl !== $('cfgCompressOutput')) {
+        $('cfgCompressOutput').checked = Boolean(cfg.compressCommandOutput);
+      }
+      if ($('cfgDedupReads') && activeEl !== $('cfgDedupReads')) {
+        $('cfgDedupReads').checked = Boolean(cfg.dedupFileReads);
+      }
+      if ($('cfgCapLargeRead') && activeEl !== $('cfgCapLargeRead')) {
+        $('cfgCapLargeRead').checked = Boolean(cfg.capLargeFileReads);
+      }
+      if ($('cfgStrictMemGate') && activeEl !== $('cfgStrictMemGate')) {
+        $('cfgStrictMemGate').checked = Boolean(cfg.strictMemoryGate);
+      }
+      if ($('cfgEfficiencyPrompt') && activeEl !== $('cfgEfficiencyPrompt')) {
+        $('cfgEfficiencyPrompt').checked = Boolean(cfg.injectEfficiencyPrompt);
+      }
+    }
+
+    if (savings) {
+      const direct = Number(savings.totalDirectSavedTokens || 0);
+      $('hubSaverTabBtn').textContent = direct > 0 ? `⚡ 节流 (-${fmtK(direct, 0)})` : '⚡ Token 节流';
+      $('tsDirectSaved').textContent = fmtK(direct, 1);
+      $('tsTodaySub').textContent = `今日 ${fmtK(savings.todaySavedTokens || 0, 1)} · 本会话 ${fmtK(savings.sessionSavedTokens || 0, 1)}`;
+      $('tsCompoundSaved').textContent = fmtK(savings.estCompoundedSavedTokens || 0, 1);
+      $('tsSavedUsd').textContent = `约省 $${Number(savings.estSavedUsd || 0).toFixed(3)} (按4轮复用)`;
+      $('tsEventsCount').textContent = String(savings.totalEvents || 0);
+      $('tsAvgRatio').textContent = `平均压缩率 ${Number(savings.avgReductionPct || 0).toFixed(1)}%`;
+
+      const stratLabels = {
+        cmd_compress: ['命令压缩', 'kind-tool_result'],
+        post_compress: ['输出压缩', 'kind-tool_result'],
+        read_dedup: ['重复读去重', 'kind-assistant'],
+        read_cap: ['大文件限行', 'kind-tool_args'],
+        memory_gate: ['记忆门控', 'kind-user'],
+        compact_rollover: ['压缩续接', 'kind-assistant'],
+      };
+      const recent = savings.recent || [];
+      const listHtml = recent.length
+        ? `<div class="audit-section-title">最近 Token 节流拦截明细</div>` +
+          recent
+            .slice(0, 8)
+            .map((r) => {
+              const [label, cls] = stratLabels[r.strategy] || [r.strategy, 'kind-tool_args'];
+              const pct = r.originalTokens > 0 ? Math.round((r.savedTokens * 100) / r.originalTokens) : 0;
+              return `
+                <div class="rank-item">
+                  <div class="rank-head">
+                    <span class="rank-title"><span class="kind-pill ${cls}">${esc(label)}</span> ${esc(r.detail || r.toolName)}</span>
+                    <span class="rank-tok" style="color:var(--ok-text)">-${fmtK(r.savedTokens)} (${pct}%)</span>
+                  </div>
+                  <div class="rank-detail">原 ~${fmtK(r.originalTokens)} tok · 工具 ${esc(r.toolName)}${r.stepIdx >= 0 ? ` · Step #${r.stepIdx}` : ''}</div>
+                </div>
+              `;
+            })
+            .join('')
+        : `<div class="empty-hint">节流引擎已就绪：后续执行构建/搜索命令、重复读文件或新开会话时将自动省流并实时记账。</div>`;
+      setHtmlIfChanged('tokenSavingsList', listHtml);
+    }
+
+    if (diag && Array.isArray(diag.tips)) {
+      const diagHtml = diag.tips.length
+        ? `<div class="audit-section-title">当前会话 Token 浪费诊断</div>
+           <div class="rank-list">${diag.tips
+             .map((t) => {
+               const cls = t.severity === 'high' ? 'diag-high' : t.severity === 'warn' ? 'diag-warn' : 'diag-info';
+               return `
+                 <div class="diag-item ${cls}">
+                   <div class="rank-head">
+                     <span class="rank-title">${esc(t.title)}</span>
+                     <span class="rank-tok">可省 ~${fmtK(t.estSaveTokens)}</span>
+                   </div>
+                   <div class="rank-detail">${esc(t.detail)}</div>
+                 </div>
+               `;
+             })
+             .join('')}</div>`
+        : '';
+      setHtmlIfChanged('tokenDiagBox', diagHtml);
+    }
+  }
+
   function renderHubStats(cfg, memSummary, cacheStats, budgetTokens = 1000000) {
     const activeEl = document.activeElement;
     if (cfg) {
-      const splitTok = cfg.splitTokens || 200000;
+      const splitTok = cfg.splitTokens || 300000;
       const warnTok = cfg.warnTokens || Math.round(splitTok * 0.75);
       const pctOfBudget = Math.round((splitTok / Math.max(1, budgetTokens)) * 100);
       if (activeEl !== $('cfgAutoCompact')) $('cfgAutoCompact').checked = Boolean(cfg.autoCompactEnabled);
@@ -245,7 +421,7 @@
       if (activeEl !== $('cfgCompactMode')) {
         $('cfgCompactMode').value = cfg.autoCompactMode || 'agent_handoff';
       }
-      const mbVal = String(Math.round((cfg.splitFullBytes || 5242880) / (1024 * 1024)));
+      const mbVal = String(Math.round((cfg.splitFullBytes || 8388608) / (1024 * 1024)));
       if (activeEl !== $('cfgSplitFullMB') && [...$('cfgSplitFullMB').options].some((o) => o.value === mbVal)) {
         $('cfgSplitFullMB').value = mbVal;
       }
@@ -257,12 +433,15 @@
       if (activeEl !== $('cfgArchiveOld')) $('cfgArchiveOld').checked = Boolean(cfg.archiveOldOnRollover);
       if (activeEl !== $('cfgAutoExtract')) $('cfgAutoExtract').checked = Boolean(cfg.autoMemoryExtract);
       if (activeEl !== $('cfgAutoInject')) $('cfgAutoInject').checked = Boolean(cfg.autoMemoryInject);
+      if ($('cfgAutoInjectLabel')) {
+        $('cfgAutoInjectLabel').textContent = `新会话自动召回 (≤${cfg.maxInjectTokens || 450} tok)`;
+      }
       if (activeEl !== $('cfgCacheEnabled')) $('cfgCacheEnabled').checked = Boolean(cfg.cacheEnabled);
       $('lcStateLabel').textContent = cfg.cacheEnabled ? '已开启' : '已暂停';
     }
 
     if (memSummary) {
-      $('hubMemTabBtn').textContent = `本地记忆库 (${memSummary.totalEntries})`;
+      $('hubMemTabBtn').textContent = `记忆 (${memSummary.totalEntries})`;
       const hist = memSummary.recentCompactions || [];
       const histHtml = hist.length
         ? `<div class="audit-section-title">最近无损压缩续接记录</div>
@@ -292,7 +471,7 @@
     }
 
     if (cacheStats) {
-      $('hubCacheTabBtn').textContent = `本地缓存 (${cacheStats.hitRatePct.toFixed(0)}%)`;
+      $('hubCacheTabBtn').textContent = `缓存 (${cacheStats.hitRatePct.toFixed(0)}%)`;
       $('lcHitRate').textContent = `${cacheStats.hitRatePct.toFixed(1)}%`;
       $('lcHitSub').textContent = `命中 ${cacheStats.totalHits} · 未命中 ${cacheStats.totalMisses}`;
       $('lcSavedMs').textContent = fmtMs(cacheStats.savedMs);
@@ -301,10 +480,12 @@
       $('lcEntriesSub').textContent = `${cacheStats.totalEntries} 项 / 上限 ${cacheStats.maxCacheMB}MB`;
 
       const nsNames = {
-        snapshot: '会话轨迹完整快照缓存 (snapshot)',
-        snapshot_prefix: '活跃会话增量前缀游标 (snapshot_prefix)',
-        digest: '无损压缩结构化摘要缓存 (digest)',
-        digest_prefix: '钩子与摘要增量游标 (digest_prefix)',
+        snapshot_rs: 'Rust 原生会话快照缓存 (snapshot_rs)',
+        outline_rs: '源码大纲与符号索引缓存 (outline_rs)',
+        snapshot: '旧版会话快照缓存 (snapshot)',
+        snapshot_prefix: '旧版增量前缀游标 (snapshot_prefix)',
+        digest: '旧版摘要缓存 (digest)',
+        digest_prefix: '旧版摘要游标 (digest_prefix)',
         sys_footprint: '系统提示词与扩展开销基线 (sys_footprint)',
         conv_list: '本地会话索引与体积缓存 (conv_list)',
       };
@@ -378,8 +559,11 @@
   }
 
   function resetMemForm() {
+    state.editingOriginWsKey = '';
     $('memEditIdInput').value = '';
     $('memKindInput').value = 'decision';
+    const keepOpt = $('memTargetScope').querySelector('option[value="keep"]');
+    if (keepOpt) keepOpt.hidden = true;
     $('memTargetScope').value = 'current';
     $('memTitleInput').value = '';
     $('memContentInput').value = '';
@@ -390,6 +574,12 @@
   }
 
   async function refreshHubMemories() {
+    const seq = ++state.hubSeq;
+    if (state.hubAbort) {
+      try { state.hubAbort.abort(); } catch (_) {}
+    }
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.hubAbort = ac;
     try {
       const wsKey = state.snap?.workspaceKey || '';
       const q = new URLSearchParams({
@@ -399,7 +589,8 @@
         kind: state.memKind || '',
         query: state.memQuery || '',
       });
-      const data = await apiGet(`/api/hub?${q.toString()}`);
+      const data = await apiGet(`/api/hub?${q.toString()}`, ac?.signal);
+      if (seq !== state.hubSeq) return;
       state.memories = data.memories || [];
       renderHubStats(
         data.config,
@@ -410,6 +601,7 @@
       renderMemoryList(state.memories);
       state.hubDirty = false;
     } catch (err) {
+      if (err?.name === 'AbortError') return;
       console.warn('[context-monitor] refreshHubMemories failed:', err);
     }
   }
@@ -422,18 +614,19 @@
       .map((item) => {
         const widthPct = item.tokens > 0 ? Math.max(0.8, Math.min(100, item.pct)) : 0;
         const subHint = item.detail ? ` <span class="bd-en">· ${esc(item.detail)}</span>` : '';
+        const col = safeColor(item.color);
         return `
           <div class="bd-row">
             <div class="bd-top">
               <div class="bd-name">
-                <span class="bd-dot" style="background:${item.color}"></span>
+                <span class="bd-dot" style="background:${col}"></span>
                 <span>${esc(item.zh)}</span>
                 <span class="bd-en">${esc(item.en)}</span>${subHint}
               </div>
               <div class="bd-val">${fmtK(item.tokens, 1)} <span class="bd-pct">(${item.pct.toFixed(1)}%)</span></div>
             </div>
             <div class="bd-track">
-              <div class="bd-fill" style="width:${widthPct.toFixed(2)}%;background:${item.color}"></div>
+              <div class="bd-fill" style="width:${widthPct.toFixed(2)}%;background:${col}"></div>
             </div>
           </div>
         `;
@@ -448,25 +641,30 @@
     $('chartHeaderMeta').textContent = `峰值 ${fmtK(w.peakTokens, 1)} · 共 ${series.length} 轮`;
 
     const svg = $('trajectorySvg');
+    const container = $('chartContainer');
     const tooltip = $('chartTooltip');
-    tooltip.hidden = true;
+    const last = series[series.length - 1];
+    const W = Math.max(280, Math.round(container.clientWidth || 640));
+    const H = 196;
 
-    const chartSig = `${document.documentElement.dataset.theme}|${w.budgetTokens}|${w.peakTokens}|${series.length}|${series[series.length - 1]?.totalContext || 0}`;
+    const chartSig = `${document.documentElement.dataset.theme}|${W}|${w.budgetTokens}|${w.peakTokens}|${series.length}|${last?.totalContext || 0}|${last?.cacheRead || 0}|${(snap.compactions || []).length}`;
     if (state.domSigs.trajectorySvg === chartSig) return;
     state.domSigs.trajectorySvg = chartSig;
+    tooltip.hidden = true;
+    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
 
     if (!series.length) {
-      svg.innerHTML = `<text x="320" y="108" text-anchor="middle" fill="var(--text-muted)" font-size="12">暂无模型调用轨迹数据</text>`;
+      svg.innerHTML = `<text x="${(W / 2).toFixed(1)}" y="${(H / 2).toFixed(1)}" text-anchor="middle" fill="var(--text-muted)" font-size="12">暂无模型调用轨迹数据</text>`;
+      container.onmousemove = null;
+      container.onmouseleave = null;
       return;
     }
 
-    const W = 640;
-    const H = 210;
-    const padL = 52;
-    const padR = 16;
+    const padL = 46;
+    const padR = 12;
     const padT = 14;
-    const padB = 26;
-    const plotW = W - padL - padR;
+    const padB = 24;
+    const plotW = Math.max(40, W - padL - padR);
     const plotH = H - padT - padB;
 
     const maxVal = Math.max(w.budgetTokens * 1.08, w.peakTokens * 1.08, 60000);
@@ -480,7 +678,7 @@
         const y = yOf(tv).toFixed(1);
         return `
           <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--border-subtle)" stroke-width="1" />
-          <text x="${padL - 8}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">${tv === 0 ? '0' : fmtK(tv, 1)}</text>
+          <text x="${padL - 6}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">${tv === 0 ? '0' : fmtK(tv, 1)}</text>
         `;
       })
       .join('');
@@ -497,7 +695,8 @@
     const areaPath = (pts) =>
       `${linePath(pts)} L${pts[pts.length - 1][0].toFixed(1)},${baseY.toFixed(1)} L${pts[0][0].toFixed(1)},${baseY.toFixed(1)} Z`;
 
-    const xStep = Math.max(1, Math.ceil((series.length - 1) / 5));
+    const maxTicks = W < 360 ? 3 : 5;
+    const xStep = Math.max(1, Math.ceil((series.length - 1) / maxTicks));
     const xLabels = [];
     for (let i = 0; i < series.length; i += xStep) {
       xLabels.push(
@@ -542,43 +741,62 @@
       ${xLabels.join('')}
     `;
 
-    const container = $('chartContainer');
+    let hoverRaf = 0;
+    let lastHoverIdx = -1;
+    let cachedRect = null;
+    container.onmouseenter = () => {
+      cachedRect = svg.getBoundingClientRect();
+    };
     container.onmousemove = (ev) => {
-      const rect = svg.getBoundingClientRect();
-      if (!rect.width) return;
-      const relX = ((ev.clientX - rect.left) / rect.width) * W;
-      const clamped = Math.max(padL, Math.min(W - padR, relX));
-      const idx =
-        series.length === 1
-          ? 0
-          : Math.round(((clamped - padL) / plotW) * (series.length - 1));
-      const pt = series[Math.max(0, Math.min(series.length - 1, idx))];
-      if (!pt) return;
+      const clientX = ev.clientX;
+      if (hoverRaf) return;
+      hoverRaf = requestAnimationFrame(() => {
+        hoverRaf = 0;
+        const rect = cachedRect && cachedRect.width ? cachedRect : svg.getBoundingClientRect();
+        if (!rect.width) return;
+        const relX = ((clientX - rect.left) / rect.width) * W;
+        const clamped = Math.max(padL, Math.min(W - padR, relX));
+        const idx =
+          series.length === 1
+            ? 0
+            : Math.round(((clamped - padL) / plotW) * (series.length - 1));
+        const safeIdx = Math.max(0, Math.min(series.length - 1, idx));
+        const pt = series[safeIdx];
+        if (!pt) return;
 
-      const gx = xOf(idx);
-      const guide = document.getElementById('hoverGuide');
-      if (guide) {
-        guide.setAttribute('x1', gx.toFixed(1));
-        guide.setAttribute('x2', gx.toFixed(1));
-        guide.setAttribute('visibility', 'visible');
-      }
-
-      const hitRate = pt.promptTokens > 0 ? ((pt.cacheRead / pt.promptTokens) * 100).toFixed(1) : '0.0';
-      const burstNote = pt.bufferedBurst ? ' (单块瞬时返回，按全轮折算)' : '';
-      tooltip.innerHTML = `
-        <div><b>#${pt.turn}</b> · ${esc(pt.modelLabel)}${pt.compacted ? ' <span style="color:#f59e0b">[压缩节点]</span>' : ''}</div>
-        <div>总上下文: <b>${fmtK(pt.totalContext, 1)}</b> · 缓存: <b>${fmtK(pt.cacheRead, 1)}</b> (${hitRate}%)</div>
-        <div>输出: ${pt.outputTokens} tok (思考 ${pt.thinkingTokens}) · TTFT ${pt.ttftSec}s · ${pt.tokPerSec} tok/s${burstNote}</div>
-      `;
-      tooltip.hidden = false;
-      const leftPx = Math.min(
-        Math.max(8, ev.clientX - rect.left - 90),
-        Math.max(8, rect.width - 250)
-      );
-      tooltip.style.left = `${leftPx}px`;
+        if (safeIdx !== lastHoverIdx) {
+          lastHoverIdx = safeIdx;
+          const gx = xOf(safeIdx);
+          const guide = document.getElementById('hoverGuide');
+          if (guide) {
+            guide.setAttribute('x1', gx.toFixed(1));
+            guide.setAttribute('x2', gx.toFixed(1));
+            guide.setAttribute('visibility', 'visible');
+          }
+          const hitRate = pt.promptTokens > 0 ? ((pt.cacheRead / pt.promptTokens) * 100).toFixed(1) : '0.0';
+          const burstNote = pt.bufferedBurst ? ' (单块瞬时返回，按全轮折算)' : '';
+          tooltip.innerHTML = `
+            <div><b>#${pt.turn}</b> · ${esc(pt.modelLabel)}${pt.compacted ? ' <span style="color:#f59e0b">[压缩节点]</span>' : ''}</div>
+            <div>总上下文: <b>${fmtK(pt.totalContext, 1)}</b> · 缓存: <b>${fmtK(pt.cacheRead, 1)}</b> (${hitRate}%)</div>
+            <div>输出: ${pt.outputTokens} tok (思考 ${pt.thinkingTokens}) · TTFT ${pt.ttftSec}s · ${pt.tokPerSec} tok/s${burstNote}</div>
+          `;
+        }
+        tooltip.hidden = false;
+        const leftPx = Math.min(
+          Math.max(8, clientX - rect.left - 90),
+          Math.max(8, rect.width - 240)
+        );
+        tooltip.style.left = `${leftPx}px`;
+      });
     };
 
     container.onmouseleave = () => {
+      if (hoverRaf) {
+        cancelAnimationFrame(hoverRaf);
+        hoverRaf = 0;
+      }
+      lastHoverIdx = -1;
+      cachedRect = null;
       tooltip.hidden = true;
       const guide = document.getElementById('hoverGuide');
       if (guide) guide.setAttribute('visibility', 'hidden');
@@ -696,18 +914,63 @@
   function renderAll(snap) {
     renderWindowCard(snap);
     renderPerfCard(snap);
+    renderTokenSaverPanel(snap.config, snap.tokenSavings, snap.tokenDiagnostics, snap.runtime);
     renderHubStats(snap.config, snap.memorySummary, snap.cacheStats, snap.window?.budgetTokens);
     renderBreakdownCard(snap);
     renderTrajectoryChart(snap);
     renderAuditTabs(snap);
   }
 
+  function resetEmptySessionView(msg) {
+    state.snap = null;
+    state.etag = '';
+    $('modelPill').textContent = '—';
+    $('windowStatusBadge').textContent = '等待首轮';
+    $('windowStatusBadge').className = 'status-badge status-healthy';
+    $('ringProgress').style.strokeDasharray = `0 ${RING_CIRCUMFERENCE.toFixed(1)}`;
+    $('ringPctVal').textContent = '0.0';
+    $('ringSubText').textContent = '0K / 1.00M';
+    $('usedVal').textContent = '0.0K';
+    $('budgetVal').textContent = '1.00M';
+    $('remainVal').textContent = '1.00M';
+    $('cacheHitVal').textContent = '0.0%';
+    $('turnCountVal').textContent = '0';
+    $('compactCountVal').textContent = '0';
+    $('costVal').textContent = '$0.00';
+    $('speedVal').textContent = '—';
+    $('ttftVal').textContent = '—';
+    $('thinkPctVal').textContent = '0.0%';
+    $('totalDurVal').textContent = '0s';
+    setHtmlIfChanged('stackedBar', '');
+    setHtmlIfChanged('breakdownList', '<div class="empty-hint">发送首条消息后将自动展示分项构成</div>');
+    setHtmlIfChanged('tabPanelTop', '<div class="empty-hint">暂无数据</div>');
+    setHtmlIfChanged('tabPanelTools', '<div class="empty-hint">暂无数据</div>');
+    setHtmlIfChanged('tabPanelAudit', '<div class="empty-hint">暂无数据</div>');
+    $('alertBanner').className = 'alert-banner alert-healthy';
+    setHtmlIfChanged('alertText', esc(msg));
+  }
+
   async function saveConfigPatch(patch) {
     try {
       const res = await apiPost('/api/config', patch);
+      if (
+        ('tokenSaverProfile' in patch ||
+          'compressCommandOutput' in patch ||
+          'dedupFileReads' in patch ||
+          'capLargeFileReads' in patch ||
+          'strictMemoryGate' in patch ||
+          'injectEfficiencyPrompt' in patch) &&
+        res.config &&
+        res.config.tokenSaverProfile === undefined
+      ) {
+        if ($('saverStaleBanner')) $('saverStaleBanner').hidden = false;
+        showToast('后台仍为旧版进程，请刷新面板或重载插件');
+        return;
+      }
       if (state.snap) {
         state.snap.config = res.config;
         renderWindowCard(state.snap);
+        renderTokenSaverPanel(res.config, state.snap.tokenSavings, state.snap.tokenDiagnostics, state.snap.runtime);
         renderHubStats(
           res.config,
           state.snap.memorySummary,
@@ -717,14 +980,23 @@
       }
       showToast('本地配置已保存生效');
     } catch (err) {
+      // Rollback UI controls to last known good config on save failure
+      if (state.snap?.config) {
+        renderTokenSaverPanel(state.snap.config, state.snap.tokenSavings, state.snap.tokenDiagnostics, state.snap.runtime);
+        renderHubStats(state.snap.config, state.snap.memorySummary, state.snap.cacheStats, state.snap.window?.budgetTokens);
+      }
       showToast(`保存失败: ${err.message}`);
     }
   }
 
   async function runCompactedRollover(btnEl) {
-    if (!state.selectedConvId) return;
+    if (!state.selectedConvId || state.rolloverInFlight) return;
+    state.rolloverInFlight = true;
+    const quickBtn = $('quickCompactBtn');
+    const execBtn = $('execCapsuleBtn');
     const origTxt = btnEl.textContent;
-    btnEl.disabled = true;
+    if (quickBtn) quickBtn.disabled = true;
+    if (execBtn) execBtn.disabled = true;
     btnEl.textContent = '⏳ 正在提炼并创建压缩会话…';
     try {
       const res = await apiPost('/api/compact/execute', {
@@ -733,11 +1005,19 @@
       });
       const box = $('rolloverResultBox');
       box.hidden = false;
-      box.innerHTML = `
-        <span>✅ 已无损压缩 <b>${fmtK(res.beforeTokens)} → ${fmtK(res.afterTokens)}</b> (节省 ${res.compressionRatioPct}%) 并归档本地记忆</span>
-        <button type="button" class="btn btn-primary btn-xs" data-jump-conv="${esc(res.newConversationId)}">立即跳转新会话 ↗</button>
-      `;
-      showToast(`已创建压缩延续会话 (${res.compressionRatioPct}% 压缩率)`);
+      if (res.status === 'already_split') {
+        box.innerHTML = `
+          <span>ℹ️ 该会话已拆分交接至 <b>${esc(res.newTitle || '延续会话')}</b>，可直接跳转避免重复创建</span>
+          <button type="button" class="btn btn-primary btn-xs" data-jump-conv="${esc(res.newConversationId)}">打开延续会话 ↗</button>
+        `;
+        showToast('该会话已拆分过，可直接跳转延续会话');
+      } else {
+        box.innerHTML = `
+          <span>✅ 已无损压缩 <b>${fmtK(res.beforeTokens)} → ${fmtK(res.afterTokens)}</b> (节省 ${res.compressionRatioPct}%) 并归档本地记忆</span>
+          <button type="button" class="btn btn-primary btn-xs" data-jump-conv="${esc(res.newConversationId)}">立即跳转新会话 ↗</button>
+        `;
+        showToast(`已创建压缩延续会话 (${res.compressionRatioPct}% 压缩率)`);
+      }
       state.hubDirty = true;
       await refreshHubMemories();
       if (window.sidecar?.ui?.toggleConversation) {
@@ -746,7 +1026,9 @@
     } catch (err) {
       showToast(`压缩续接失败: ${err.message}`);
     } finally {
-      btnEl.disabled = false;
+      state.rolloverInFlight = false;
+      if (quickBtn) quickBtn.disabled = false;
+      if (execBtn) execBtn.disabled = false;
       btnEl.textContent = origTxt;
     }
   }
@@ -822,43 +1104,72 @@
     state.pollTimer = setTimeout(() => pollSnapshot(false), delay);
   }
 
-  async function pollSnapshot(force = false) {
+  async function pollSnapshot(force = false, showFeedback = false) {
     if (state.pollInFlight && !force) return;
+    const seq = ++state.pollSeq;
+    if (force && state.pollAbort) {
+      try { state.pollAbort.abort(); } catch (_) {}
+    }
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    state.pollAbort = ac;
     state.pollInFlight = true;
     try {
-      if (force) state.unchangedStreak = 0;
+      if (force) {
+        state.unchangedStreak = 0;
+        state.etag = '';
+      }
       await refreshConversationsList();
+      if (seq !== state.pollSeq) return;
       const q = new URLSearchParams();
       if (state.selectedConvId) q.set('conversationId', state.selectedConvId);
+      if (state.snap?.workspaceKey) q.set('workspaceKey', state.snap.workspaceKey);
       if (!force && state.etag) q.set('etag', state.etag);
 
-      const res = await apiGet(`/api/snapshot?${q.toString()}`);
+      const res = await apiGet(`/api/snapshot?${q.toString()}`, ac?.signal);
+      if (seq !== state.pollSeq) return;
       $('liveDot').style.background = '#10b981';
+      $('liveDot').title = '本地离线监控运行正常';
 
       if (res.unchanged) {
         state.unchangedStreak++;
-        if (res.cacheStats || res.memorySummary) {
-          renderHubStats(
-            res.config,
-            res.memorySummary,
-            res.cacheStats,
-            state.snap?.window?.budgetTokens || 1000000
-          );
+        const metaSig = JSON.stringify([res.config, res.tokenSavings, res.cacheStats, res.memorySummary]);
+        if (state.domSigs.unchangedMeta !== metaSig) {
+          state.domSigs.unchangedMeta = metaSig;
+          if (res.tokenSavings || res.tokenDiagnostics || res.config) {
+            if (state.snap) {
+              state.snap.config = res.config || state.snap.config;
+              state.snap.tokenSavings = res.tokenSavings || state.snap.tokenSavings;
+              state.snap.tokenDiagnostics = res.tokenDiagnostics || state.snap.tokenDiagnostics;
+              renderWindowCard(state.snap);
+            }
+            renderTokenSaverPanel(res.config, res.tokenSavings, res.tokenDiagnostics || state.snap?.tokenDiagnostics, res.runtime || state.snap?.runtime);
+          }
+          if (res.cacheStats || res.memorySummary) {
+            renderHubStats(
+              res.config,
+              res.memorySummary,
+              res.cacheStats,
+              state.snap?.window?.budgetTokens || 1000000
+            );
+          }
         }
         if (state.hubDirty && state.activeHub === 'memory') {
           await refreshHubMemories();
         }
+        if (showFeedback) showToast('已刷新至最新状态');
         return;
       }
       if (!res.found) {
         state.unchangedStreak++;
-        $('alertBanner').className = 'alert-banner alert-healthy';
-        $('alertText').textContent =
-          res.error || '当前会话尚未生成本地轨迹，发送首条消息后将自动刷新';
+        resetEmptySessionView(
+          res.error || '当前会话尚未生成本地轨迹，发送首条消息后将自动刷新'
+        );
+        if (showFeedback) showToast(res.error || '当前会话暂无轨迹数据');
         return;
       }
 
       state.unchangedStreak = 0;
+      state.domSigs.unchangedMeta = '';
       state.etag = res.etag || '';
       state.snap = res;
       if (!state.selectedConvId && res.conversationId) {
@@ -868,12 +1179,18 @@
       if (state.hubDirty || state.activeHub === 'memory') {
         await refreshHubMemories();
       }
+      if (showFeedback) showToast('已刷新最新上下文与缓存状态');
     } catch (err) {
+      if (err?.name === 'AbortError' || seq !== state.pollSeq) return;
       state.unchangedStreak++;
       $('liveDot').style.background = '#f59e0b';
+      $('liveDot').title = `连接异常：${err.message}`;
+      if (showFeedback) {
+        showToast(`刷新失败: ${err.message}`);
+      }
       if (!state.snap) {
         $('alertBanner').className = 'alert-banner alert-warn';
-        $('alertText').textContent = `本地监控服务连接重试中：${err.message}`;
+        setHtmlIfChanged('alertText', esc(`本地监控服务连接重试中：${err.message}`));
         const select = $('convSelect');
         if (select && select.options.length === 1 && !select.options[0].value) {
           select.options[0].textContent = '等待本地监控服务响应…';
@@ -881,8 +1198,10 @@
       }
       console.warn('[context-monitor] snapshot poll failed:', err);
     } finally {
-      state.pollInFlight = false;
-      scheduleNextPoll();
+      if (seq === state.pollSeq) {
+        state.pollInFlight = false;
+        scheduleNextPoll();
+      }
     }
   }
 
@@ -897,10 +1216,24 @@
     pollSnapshot(true);
   });
 
-  $('refreshBtn').addEventListener('click', () => {
+  $('refreshBtn').addEventListener('click', async (e) => {
+    if (e.shiftKey) {
+      window.location.reload();
+      return;
+    }
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    btn.classList.add('spinning');
     state.lastConvFetch = 0;
+    state.etag = '';
     state.hubDirty = true;
-    pollSnapshot(true);
+    state.domSigs = {};
+    try {
+      await pollSnapshot(true, true);
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('spinning');
+    }
   });
 
   $('themeBtn').addEventListener('click', () => {
@@ -914,14 +1247,80 @@
   // Hub tabs
   document.querySelectorAll('.hub-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
-      document.querySelectorAll('.hub-tab').forEach((b) => b.classList.remove('active'));
+      document.querySelectorAll('.hub-tab').forEach((b) => {
+        b.classList.remove('active');
+        b.setAttribute('aria-selected', 'false');
+      });
       btn.classList.add('active');
+      btn.setAttribute('aria-selected', 'true');
       state.activeHub = btn.dataset.hub;
+      $('hubPanelSaver').hidden = state.activeHub !== 'saver';
       $('hubPanelCompact').hidden = state.activeHub !== 'compact';
       $('hubPanelMemory').hidden = state.activeHub !== 'memory';
       $('hubPanelCache').hidden = state.activeHub !== 'cache';
       if (state.activeHub === 'memory') refreshHubMemories();
     });
+  });
+
+  // Token Saver profile & toggle bindings
+  document.querySelectorAll('[data-saver-profile]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      saveConfigPatch({ tokenSaverProfile: btn.dataset.saverProfile });
+    });
+  });
+  $('cfgCompressOutput')?.addEventListener('change', (e) => {
+    const patch = { compressCommandOutput: e.target.checked };
+    if (e.target.checked && state.snap?.config && !state.snap.config.tokenSaverEnabled) {
+      patch.tokenSaverEnabled = true;
+    }
+    saveConfigPatch(patch);
+  });
+  $('cfgDedupReads')?.addEventListener('change', (e) => {
+    const patch = { dedupFileReads: e.target.checked };
+    if (e.target.checked && state.snap?.config && !state.snap.config.tokenSaverEnabled) {
+      patch.tokenSaverEnabled = true;
+    }
+    saveConfigPatch(patch);
+  });
+  $('cfgCapLargeRead')?.addEventListener('change', (e) => {
+    const patch = { capLargeFileReads: e.target.checked };
+    if (e.target.checked && state.snap?.config && !state.snap.config.tokenSaverEnabled) {
+      patch.tokenSaverEnabled = true;
+    }
+    saveConfigPatch(patch);
+  });
+  $('cfgStrictMemGate')?.addEventListener('change', (e) => {
+    const patch = { strictMemoryGate: e.target.checked };
+    if (e.target.checked && state.snap?.config && !state.snap.config.tokenSaverEnabled) {
+      patch.tokenSaverEnabled = true;
+    }
+    saveConfigPatch(patch);
+  });
+  $('cfgEfficiencyPrompt')?.addEventListener('change', (e) => {
+    const patch = { injectEfficiencyPrompt: e.target.checked };
+    if (e.target.checked && state.snap?.config && !state.snap.config.tokenSaverEnabled) {
+      patch.tokenSaverEnabled = true;
+    }
+    saveConfigPatch(patch);
+  });
+  $('resetSavingsBtn')?.addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await apiPost('/api/savings/reset', {
+        conversationId: state.selectedConvId || '',
+      });
+      if (state.snap) {
+        state.snap.tokenSavings = res.tokenSavings;
+        renderWindowCard(state.snap);
+      }
+      renderTokenSaverPanel(state.snap?.config, res.tokenSavings, state.snap?.tokenDiagnostics, state.snap?.runtime);
+      showToast(`已清空 ${res.removed || 0} 条节流账本记录`);
+    } catch (err) {
+      showToast(`重置失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   // Audit tabs
@@ -976,8 +1375,23 @@
     saveConfigPatch({ cacheEnabled: e.target.checked })
   );
 
+  // Quick auto-toggle switches (synced with Hub settings)
+  $('quickAutoExtractToggle')?.addEventListener('change', (e) => {
+    saveConfigPatch({ autoMemoryExtract: e.target.checked });
+  });
+  $('quickAutoCompactToggle')?.addEventListener('change', (e) => {
+    if (e.target.checked) {
+      const nextMode = $('cfgCompactMode')?.value === 'auto_rollover' ? 'auto_rollover' : 'agent_handoff';
+      saveConfigPatch({ autoCompactEnabled: true, autoCompactMode: nextMode });
+    } else {
+      saveConfigPatch({ autoCompactEnabled: false });
+    }
+  });
+
   // Quick & Hub Compaction actions
-  $('quickExtractBtn').addEventListener('click', async () => {
+  $('quickExtractBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await apiPost('/api/memory/extract', {
         conversationId: state.selectedConvId,
@@ -987,28 +1401,35 @@
       await refreshHubMemories();
     } catch (err) {
       showToast(`提炼失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 
   $('quickCompactBtn').addEventListener('click', (e) => runCompactedRollover(e.currentTarget));
   $('execCapsuleBtn').addEventListener('click', (e) => runCompactedRollover(e.currentTarget));
 
-  $('previewCapsuleBtn').addEventListener('click', async () => {
+  $('previewCapsuleBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await apiPost('/api/compact/preview', {
         conversationId: state.selectedConvId,
       });
+      state.lastCapsuleMarkdown = res.markdown || '';
       const box = $('capsulePreviewBox');
       box.hidden = false;
       box.innerHTML = `
         <div class="rank-head">
           <span class="rank-title">📦 压缩预览：${fmtK(res.beforeTokens)} → ${fmtK(res.afterTokens)} (节省 ${res.compressionRatioPct}%)</span>
-          <button type="button" class="btn btn-soft btn-xs" data-copy-raw="${esc(res.markdown)}">复制胶囊全文</button>
+          <button type="button" class="btn btn-soft btn-xs" data-copy-capsule="1">复制胶囊全文</button>
         </div>
         <pre class="capsule-pre">${esc(res.markdown)}</pre>
       `;
     } catch (err) {
       showToast(`预览失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -1030,15 +1451,19 @@
     refreshHubMemories();
   });
 
-  $('pruneMemBtn').addEventListener('click', async () => {
+  $('pruneMemBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await apiPost('/api/memory/prune', {
         workspaceKey: state.snap?.workspaceKey || '',
       });
-      showToast(`已清理 ${res.pruned} 条陈旧零召回自动快照`);
+      showToast(`已清理 ${res.removed ?? res.pruned ?? 0} 条陈旧零召回自动快照`);
       await refreshHubMemories();
     } catch (err) {
       showToast(`清理失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -1060,10 +1485,16 @@
 
   $('newMemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = $('memSubmitBtn');
+    submitBtn.disabled = true;
     const editId = $('memEditIdInput').value.trim();
     const targetScope = $('memTargetScope').value;
     const wsKey =
-      targetScope === 'global' ? 'global' : state.snap?.workspaceKey || 'global';
+      targetScope === 'keep' && state.editingOriginWsKey
+        ? state.editingOriginWsKey
+        : targetScope === 'global'
+          ? 'global'
+          : state.snap?.workspaceKey || 'global';
     try {
       await apiPost('/api/memory/save', {
         id: editId,
@@ -1081,29 +1512,89 @@
       await refreshHubMemories();
     } catch (err) {
       showToast(`保存失败: ${err.message}`);
+    } finally {
+      submitBtn.disabled = false;
     }
   });
 
-  // Cache buttons
-  $('pruneCacheBtn').addEventListener('click', async () => {
+  // Cache & Workspace Symbol Map buttons
+  async function runWorkspaceSymbolMapLookup() {
+    const btn = $('runMapBtn');
+    const box = $('symbolMapBox');
+    if (!btn || !box) return;
+    const customDir = ($('mapDirInput')?.value || '').trim();
+    const wsKey = state.snap?.workspaceKey || '';
+    const q = ($('mapQueryInput')?.value || '').trim();
+    btn.disabled = true;
+    try {
+      const qs = new URLSearchParams({
+        workspaceKey: wsKey,
+        query: q,
+        maxFiles: '24',
+        maxSyms: '8',
+      });
+      if (customDir) qs.set('dir', customDir);
+      const res = await apiGet(`/api/map?${qs.toString()}`);
+      box.hidden = false;
+      box.textContent = res.markdown || '(无匹配符号)';
+      if (res.cacheStats) {
+        renderHubStats(null, null, res.cacheStats);
+      }
+    } catch (err) {
+      box.hidden = false;
+      if (String(err.message || '').includes('HTTP 404')) {
+        box.textContent = '当前侧边栏后台进程仍为旧版（未包含 /api/map），请关闭重开侧边栏或重载插件后重试。';
+        if ($('saverStaleBanner')) $('saverStaleBanner').hidden = false;
+      } else {
+        box.textContent = `符号地图检索失败: ${err.message}`;
+      }
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $('runMapBtn')?.addEventListener('click', runWorkspaceSymbolMapLookup);
+  $('mapQueryInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runWorkspaceSymbolMapLookup();
+    }
+  });
+  $('mapDirInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      runWorkspaceSymbolMapLookup();
+    }
+  });
+
+  $('pruneCacheBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await apiPost('/api/cache/clear', { mode: 'expired' });
       renderHubStats(null, null, res.cacheStats);
-      showToast(`已清理 ${res.cleared} 条过期/超限缓存`);
+      const legacyN = res.legacyFilesCleaned || 0;
+      const extra = legacyN > 0 ? `，并回收 ${legacyN} 个旧状态文件` : '';
+      showToast(`已清理 ${res.removed ?? res.cleared ?? 0} 条过期/旧版缓存${extra}`);
     } catch (err) {
       showToast(`清理失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 
-  $('clearCacheBtn').addEventListener('click', async () => {
+  $('clearCacheBtn').addEventListener('click', async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
     try {
       const res = await apiPost('/api/cache/clear', { mode: 'reset_all' });
       state.etag = '';
       renderHubStats(null, null, res.cacheStats);
-      showToast(`已清空并重建 ${res.cleared} 条本地缓存记录`);
+      showToast(`已清空并重建 ${res.removed ?? res.cleared ?? 0} 条本地缓存记录`);
       pollSnapshot(true);
     } catch (err) {
       showToast(`清空失败: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -1112,17 +1603,13 @@
     const copyBtn = e.target.closest('[data-copy]');
     if (copyBtn) {
       const text = copyBtn.getAttribute('data-copy');
-      navigator.clipboard?.writeText(text).then(
-        () => showToast(`已复制 '${text}'，粘贴至输入框即可执行`),
-        () => showToast(`请在输入框输入 ${text}`)
-      );
+      await copyToClipboard(text, `已复制 '${text}'，粘贴至输入框即可执行`, `请在输入框输入 ${text}`);
       return;
     }
 
-    const copyRaw = e.target.closest('[data-copy-raw]');
-    if (copyRaw) {
-      const text = copyRaw.getAttribute('data-copy-raw');
-      navigator.clipboard?.writeText(text).then(() => showToast('已复制压缩胶囊全文'));
+    const copyCap = e.target.closest('[data-copy-capsule]');
+    if (copyCap) {
+      await copyToClipboard(state.lastCapsuleMarkdown || '', '已复制压缩胶囊全文');
       return;
     }
 
@@ -1141,9 +1628,16 @@
 
     const pinBtn = e.target.closest('[data-pin-mem]');
     if (pinBtn) {
-      const id = pinBtn.getAttribute('data-pin-mem');
-      await apiPost('/api/memory/pin', { id });
-      await refreshHubMemories();
+      pinBtn.disabled = true;
+      try {
+        const id = pinBtn.getAttribute('data-pin-mem');
+        await apiPost('/api/memory/pin', { id });
+        await refreshHubMemories();
+      } catch (err) {
+        showToast(`置顶切换失败: ${err.message}`);
+      } finally {
+        pinBtn.disabled = false;
+      }
       return;
     }
 
@@ -1154,7 +1648,20 @@
       if (found) {
         $('memEditIdInput').value = found.id;
         $('memKindInput').value = found.kind || 'note';
-        $('memTargetScope').value = found.workspace_key === 'global' ? 'global' : 'current';
+        const curWs = state.snap?.workspaceKey || '';
+        const keepOpt = $('memTargetScope').querySelector('option[value="keep"]');
+        if (found.workspace_key && found.workspace_key !== 'global' && found.workspace_key !== curWs) {
+          state.editingOriginWsKey = found.workspace_key;
+          if (keepOpt) {
+            keepOpt.hidden = false;
+            keepOpt.textContent = `保持原工作区 (${found.workspace_label || found.workspace_key})`;
+          }
+          $('memTargetScope').value = 'keep';
+        } else {
+          state.editingOriginWsKey = '';
+          if (keepOpt) keepOpt.hidden = true;
+          $('memTargetScope').value = found.workspace_key === 'global' ? 'global' : 'current';
+        }
         $('memTitleInput').value = found.title || '';
         $('memContentInput').value = found.content || '';
         $('memTagsInput').value = found.tags || '';
@@ -1172,22 +1679,39 @@
       const id = copyMemBtn.getAttribute('data-copy-mem');
       const found = state.memories.find((m) => m.id === id);
       if (found) {
-        navigator.clipboard?.writeText(`【${found.title}】\n${found.content}`);
-        showToast('已复制记忆条目内容');
+        await copyToClipboard(`【${found.title}】\n${found.content}`, '已复制记忆条目内容');
       }
       return;
     }
 
     const delBtn = e.target.closest('[data-del-mem]');
     if (delBtn) {
-      const id = delBtn.getAttribute('data-del-mem');
-      await apiPost('/api/memory/delete', { id });
-      if ($('memEditIdInput').value === id) {
-        resetMemForm();
-        $('newMemForm').hidden = true;
+      if (delBtn.dataset.confirmDel !== '1') {
+        delBtn.dataset.confirmDel = '1';
+        delBtn.textContent = '确认删除?';
+        setTimeout(() => {
+          if (delBtn.isConnected && delBtn.dataset.confirmDel === '1') {
+            delBtn.dataset.confirmDel = '';
+            delBtn.textContent = '删除';
+          }
+        }, 3000);
+        return;
       }
-      showToast('已删除记忆条目');
-      await refreshHubMemories();
+      delBtn.disabled = true;
+      try {
+        const id = delBtn.getAttribute('data-del-mem');
+        await apiPost('/api/memory/delete', { id });
+        if ($('memEditIdInput').value === id) {
+          resetMemForm();
+          $('newMemForm').hidden = true;
+        }
+        showToast('已删除记忆条目');
+        await refreshHubMemories();
+      } catch (err) {
+        showToast(`删除失败: ${err.message}`);
+      } finally {
+        delBtn.disabled = false;
+      }
     }
   });
 
