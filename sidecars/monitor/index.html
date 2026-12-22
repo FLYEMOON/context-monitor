@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>上下文监控 · 本地记忆 · 本地缓存</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top compact session & offline status bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="live-dot" id="liveDot" title="纯本地只读轮询（空闲自适应退避，零联网）"></span>
+        <span class="offline-label">本地离线中枢</span>
+        <select id="convSelect" class="conv-select" aria-label="选择本地会话">
+          <option value="">正在加载本地会话…</option>
+        </select>
+      </div>
+      <div class="topbar-right">
+        <button id="refreshBtn" class="icon-btn" title="立即刷新本地轨迹与缓存状态" type="button">↻</button>
+        <button id="themeBtn" class="icon-btn" title="切换浅色/深色主题" type="button">◐</button>
+      </div>
+    </header>
+
+    <main id="mainContent" class="cards-stack">
+      <!-- Card 1: Context Window Usage + Quick Actions -->
+      <section class="card">
+        <div class="card-header">
+          <div class="card-title-row">
+            <h2 class="card-title">上下文窗口占用</h2>
+            <span id="modelPill" class="model-pill">—</span>
+          </div>
+          <span id="windowStatusBadge" class="status-badge status-healthy">运行健康</span>
+        </div>
+
+        <div class="window-grid">
+          <div class="ring-wrap">
+            <svg class="ring-svg" viewBox="0 0 120 120" aria-hidden="true">
+              <defs>
+                <linearGradient id="ringGradHealthy" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#6366F1" />
+                  <stop offset="100%" stop-color="#38BDF8" />
+                </linearGradient>
+                <linearGradient id="ringGradWarn" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#F59E0B" />
+                  <stop offset="100%" stop-color="#F97316" />
+                </linearGradient>
+                <linearGradient id="ringGradDanger" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#FB7185" />
+                  <stop offset="100%" stop-color="#E11D48" />
+                </linearGradient>
+              </defs>
+              <circle class="ring-track" cx="60" cy="60" r="49" />
+              <circle id="ringProgress" class="ring-progress" cx="60" cy="60" r="49" />
+            </svg>
+            <div class="ring-center">
+              <span class="ring-caption">已占用</span>
+              <div class="ring-pct"><span id="ringPctVal">0.0</span><small>%</small></div>
+              <span id="ringSubText" class="ring-sub">0K / 1.00M</span>
+            </div>
+          </div>
+
+          <div class="window-right">
+            <div class="stat-trio">
+              <div class="mini-box">
+                <span class="mini-label">当前已用</span>
+                <strong id="usedVal" class="mini-val">0.0K</strong>
+              </div>
+              <div class="mini-box">
+                <span class="mini-label">预算上限</span>
+                <strong id="budgetVal" class="mini-val">1.00M</strong>
+              </div>
+              <div class="mini-box">
+                <span class="mini-label">剩余可用</span>
+                <strong id="remainVal" class="mini-val mini-val-accent">1.00M</strong>
+              </div>
+            </div>
+
+            <div id="stackedBar" class="stacked-bar" title="上下文预算分项占用比例"></div>
+
+            <div class="meta-strip">
+              <span>缓存命中 <b id="cacheHitVal">0.0%</b></span>
+              <span>轮次 <b id="turnCountVal">0</b></span>
+              <span>压缩 <b id="compactCountVal">0</b></span>
+              <span>估算 <b id="costVal">$0.00</b></span>
+            </div>
+          </div>
+        </div>
+
+        <div id="alertBanner" class="alert-banner alert-healthy">
+          <span class="alert-dot"></span>
+          <div id="alertText" class="alert-text">正在读取本地上下文轨迹…</div>
+        </div>
+
+        <div class="quick-action-bar">
+          <span id="autoGuardChip" class="guard-chip">自动守护: 开启 (≥80%)</span>
+          <div class="quick-btn-group">
+            <button id="quickExtractBtn" class="btn btn-soft" type="button" title="从当前会话轨迹离线提炼关键目标与改动文件存入本地记忆库">🧠 提炼本会话记忆</button>
+            <button id="quickCompactBtn" class="btn btn-primary" type="button" title="归档压缩前记忆快照，生成高保真无损胶囊并创建延续会话">⚡ 无损压缩续接</button>
+          </div>
+        </div>
+        <div id="rolloverResultBox" class="rollover-result" hidden></div>
+      </section>
+
+      <!-- Card 2: Generation Performance & Thinking Overhead -->
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">生成性能与思考开销</h2>
+          <span id="perfBadge" class="status-badge status-perf">响应正常</span>
+        </div>
+
+        <div class="perf-grid">
+          <div class="perf-box">
+            <span class="mini-label">去噪流式正文速度</span>
+            <div class="perf-main"><strong id="speedVal">0.0</strong> <small>tok/s</small></div>
+            <span id="speedSub" class="perf-sub">中位 0.0 · 含思考吞吐 0.0</span>
+          </div>
+          <div class="perf-box">
+            <span class="mini-label">首字延迟 <span class="mono-cap">TTFT</span></span>
+            <div class="perf-main"><strong id="ttftVal">0.00s</strong></div>
+            <span id="ttftSub" class="perf-sub">中位首字 0.00s</span>
+          </div>
+          <div class="perf-box">
+            <span class="mini-label">思考 token 占比</span>
+            <div class="perf-main"><strong id="thinkPctVal">0.0%</strong></div>
+            <span id="thinkSub" class="perf-sub">思考 0.0K / 正文 0.0K</span>
+          </div>
+          <div class="perf-box">
+            <span class="mini-label">累计生成耗时</span>
+            <div class="perf-main"><strong id="totalDurVal">0s</strong></div>
+            <span id="latestDurSub" class="perf-sub">最近一轮 0.00s · 0 tok</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 3: Auto-Split, Compaction, Local Memory & Local Cache Hub -->
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">自动压缩拆分 · 本地记忆 · 本地缓存</h2>
+          <span id="hubHeaderMeta" class="header-meta">SQLite FTS5 + WAL 离线引擎</span>
+        </div>
+
+        <div class="segmented-tabs" role="tablist">
+          <button class="seg-tab hub-tab active" data-hub="compact" type="button">自动压缩与拆分</button>
+          <button id="hubMemTabBtn" class="seg-tab hub-tab" data-hub="memory" type="button">本地记忆库 (0)</button>
+          <button id="hubCacheTabBtn" class="seg-tab hub-tab" data-hub="cache" type="button">本地缓存加速</button>
+        </div>
+
+        <!-- Hub Tab 1: Unified Auto-Split & Compaction -->
+        <div id="hubPanelCompact" class="hub-panel">
+          <div class="setting-list">
+            <label class="setting-row">
+              <div>
+                <div class="setting-title">启用多维负载监控与自动压缩/拆分守护</div>
+                <div class="setting-desc">同时监控主会话 Token、有效步数与轨迹体积（`/compact` 后自动复位基线）</div>
+              </div>
+              <input id="cfgAutoCompact" type="checkbox" class="toggle-input" checked />
+            </label>
+
+            <div class="setting-row">
+              <div style="flex:1">
+                <div class="setting-title">主会话触发水位：<span id="cfgSplitTokLabel" class="mono-accent">200K</span> <small id="cfgWarnTokHint" class="text-muted">(预警 150K · 约 20% 预算)</small></div>
+                <input id="cfgSplitTokSlider" type="range" min="100000" max="960000" step="20000" value="200000" class="range-slider" />
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">高水位执行策略</div>
+                <div class="setting-desc">精细交接模式支持「最后 1–2 步收尾豁免」并融合本地长期记忆</div>
+              </div>
+              <select id="cfgCompactMode" class="mini-select">
+                <option value="agent_handoff">智能体精细交接拆分 (推荐)</option>
+                <option value="auto_rollover">空闲全自动无损胶囊续接</option>
+                <option value="checkpoint_and_prompt">仅存记忆快照 + 预警提示</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div>
+                <div class="setting-title">轨迹体积上限 / 子代理收敛水位</div>
+                <div class="setting-desc">子代理/Swarm Worker 触线仅收敛汇报父会话，绝不误拆顶层会话</div>
+              </div>
+              <div class="quick-btn-group">
+                <select id="cfgSplitFullMB" class="mini-select" title="完整轨迹 transcript_full.jsonl 拆分体积阈值">
+                  <option value="3">轨迹 3.0 MB</option>
+                  <option value="5" selected>轨迹 5.0 MB</option>
+                  <option value="8">轨迹 8.0 MB</option>
+                  <option value="12">轨迹 12.0 MB</option>
+                </select>
+                <select id="cfgSubSplitTok" class="mini-select" title="子代理高水位收敛通知阈值">
+                  <option value="180000">子代理 180K</option>
+                  <option value="240000" selected>子代理 240K</option>
+                  <option value="320000">子代理 320K</option>
+                  <option value="480000">子代理 480K</option>
+                  <option value="640000">子代理 640K</option>
+                </select>
+              </div>
+            </div>
+
+            <label class="setting-row">
+              <div>
+                <div class="setting-title">活跃子代理防冲突锁 & 续接后归档旧会话</div>
+                <div class="setting-desc">有子代理运行中时禁止并发拆分；勾选右侧可在续接后自动归档旧会话</div>
+              </div>
+              <div class="quick-btn-group">
+                <label class="inline-check" title="子代理运行中时阻止并发拆分">
+                  <input id="cfgBlockSubagents" type="checkbox" checked />
+                  <span style="font-size:11px">子代理锁</span>
+                </label>
+                <label class="inline-check" title="创建延续会话后自动归档旧会话">
+                  <input id="cfgArchiveOld" type="checkbox" />
+                  <span style="font-size:11px">归档旧会话</span>
+                </label>
+              </div>
+            </label>
+          </div>
+
+          <div class="compact-action-row">
+            <button id="previewCapsuleBtn" class="btn btn-soft" type="button">🔍 预览当前压缩胶囊</button>
+            <button id="execCapsuleBtn" class="btn btn-primary" type="button">⚡ 立即生成压缩延续会话</button>
+          </div>
+
+          <div id="capsulePreviewBox" class="capsule-preview" hidden></div>
+          <div id="compactHistoryBox" class="compact-history"></div>
+        </div>
+
+        <!-- Hub Tab 2: Local Memory Bank -->
+        <div id="hubPanelMemory" class="hub-panel" hidden>
+          <div class="mem-toggles-bar" style="justify-content:space-between">
+            <div class="quick-btn-group" style="gap:12px">
+              <label class="inline-check">
+                <input id="cfgAutoExtract" type="checkbox" checked />
+                <span>自动沉淀改动记忆</span>
+              </label>
+              <label class="inline-check">
+                <input id="cfgAutoInject" type="checkbox" checked />
+                <span>新会话自动召回 (≤800 tok)</span>
+              </label>
+            </div>
+            <button id="pruneMemBtn" class="btn btn-soft btn-xs" type="button" title="清理超期且零召回的未置顶自动快照，保留置顶与手动记忆">🧹 清理陈旧快照</button>
+          </div>
+
+          <div class="mem-toolbar">
+            <input id="memSearchInput" type="search" class="mem-search" placeholder="混合检索中文词组、文件名、代码符号或标签…" />
+            <select id="memKindFilter" class="mini-select" title="按记忆类型过滤">
+              <option value="">全部类型</option>
+              <option value="decision">架构约定</option>
+              <option value="bugfix">排障根因</option>
+              <option value="preference">偏好规则</option>
+              <option value="note">重要笔记</option>
+              <option value="auto">自动快照</option>
+            </select>
+            <select id="memScopeSelect" class="mini-select" title="按工作区范围过滤">
+              <option value="workspace">当前工作区 + 全局</option>
+              <option value="all">全部工作区</option>
+            </select>
+            <button id="toggleNewMemBtn" class="btn btn-primary" type="button">+ 新增</button>
+          </div>
+
+          <form id="newMemForm" class="mem-form" hidden>
+            <input id="memEditIdInput" type="hidden" value="" />
+            <div class="form-row-2">
+              <select id="memKindInput" class="mini-select">
+                <option value="decision">架构约定 (decision)</option>
+                <option value="bugfix">排障根因 (bugfix)</option>
+                <option value="preference">偏好规则 (preference)</option>
+                <option value="note">重要笔记 (note)</option>
+                <option value="checkpoint">压缩快照 (checkpoint)</option>
+                <option value="milestone">阶段沉淀 (milestone)</option>
+              </select>
+              <select id="memTargetScope" class="mini-select">
+                <option value="current">绑定当前工作区</option>
+                <option value="global">全局通用 (Global)</option>
+              </select>
+            </div>
+            <input id="memTitleInput" type="text" class="form-input" placeholder="记忆标题（如：插件钩子必须避免阻塞热路径）" required />
+            <textarea id="memContentInput" rows="3" class="form-textarea" placeholder="具体结论、踩坑经验、关键路径或命令…" required></textarea>
+            <div class="form-foot">
+              <input id="memTagsInput" type="text" class="form-input" style="flex:1" placeholder="标签（逗号分隔，可选）" />
+              <label class="inline-check">
+                <input id="memPinInput" type="checkbox" checked />
+                <span>置顶常驻</span>
+              </label>
+              <button id="cancelEditMemBtn" type="button" class="btn btn-soft" hidden>取消</button>
+              <button id="memSubmitBtn" type="submit" class="btn btn-primary">保存记忆</button>
+            </div>
+          </form>
+
+          <div id="memoryListBox" class="rank-list"></div>
+        </div>
+
+        <!-- Hub Tab 3: Local Cache -->
+        <div id="hubPanelCache" class="hub-panel" hidden>
+          <div class="perf-grid" style="margin-bottom:10px">
+            <div class="perf-box">
+              <span class="mini-label">本地缓存命中率</span>
+              <div class="perf-main"><strong id="lcHitRate">0.0%</strong></div>
+              <span id="lcHitSub" class="perf-sub">命中 0 · 未命中 0</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">累计节省解析耗时</span>
+              <div class="perf-main"><strong id="lcSavedMs">0ms</strong></div>
+              <span id="lcSavedBytes" class="perf-sub">复用 0 KB 载荷</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">缓存库磁盘占用</span>
+              <div class="perf-main"><strong id="lcDiskSize">0 KB</strong></div>
+              <span id="lcEntriesSub" class="perf-sub">0 条缓存项 / 上限 64MB</span>
+            </div>
+            <div class="perf-box">
+              <span class="mini-label">持久化加速状态</span>
+              <div class="perf-main">
+                <label class="inline-check" style="font-size:13px;margin-top:2px">
+                  <input id="cfgCacheEnabled" type="checkbox" checked />
+                  <span id="lcStateLabel">已开启</span>
+                </label>
+              </div>
+              <span class="perf-sub">SQLite WAL + LRU</span>
+            </div>
+          </div>
+
+          <div id="cacheNsList" class="rank-list" style="margin-bottom:10px"></div>
+
+          <div class="compact-action-row">
+            <button id="pruneCacheBtn" class="btn btn-soft" type="button">🧹 清理过期与超限项</button>
+            <button id="clearCacheBtn" class="btn btn-danger-soft" type="button">🗑️ 清空并重建本地缓存</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Card 4: Context Breakdown -->
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">上下文分项构成</h2>
+          <span id="fixedOverheadLabel" class="header-meta">固定系统/扩展开销 0.0K (0.0% 预算)</span>
+        </div>
+        <div id="breakdownList" class="breakdown-list"></div>
+      </section>
+
+      <!-- Card 5: Evolution Trajectory & Compaction Nodes -->
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">演进轨迹与压缩节点</h2>
+          <span id="chartHeaderMeta" class="header-meta">峰值 0.0K · 共 0 轮</span>
+        </div>
+
+        <div class="chart-container" id="chartContainer">
+          <svg id="trajectorySvg" class="trajectory-svg" viewBox="0 0 640 210" preserveAspectRatio="none"></svg>
+          <div id="chartTooltip" class="chart-tooltip" hidden></div>
+        </div>
+
+        <div class="chart-legend">
+          <span class="legend-item"><i class="legend-swatch swatch-total"></i>总上下文</span>
+          <span class="legend-item"><i class="legend-swatch swatch-cache"></i>缓存命中部分</span>
+          <span class="legend-item"><i class="legend-swatch swatch-compact"></i>压缩节点</span>
+        </div>
+      </section>
+
+      <!-- Card 6: Bottom 3-Tab Audit -->
+      <section class="card">
+        <div class="segmented-tabs" role="tablist">
+          <button class="seg-tab audit-tab active" data-tab="top" role="tab" type="button">消耗排行 Top 12</button>
+          <button class="seg-tab audit-tab" data-tab="tools" role="tab" type="button">工具开销</button>
+          <button class="seg-tab audit-tab" data-tab="audit" role="tab" type="button">底层技术审计</button>
+        </div>
+
+        <div id="tabPanelTop" class="tab-panel"></div>
+        <div id="tabPanelTools" class="tab-panel" hidden></div>
+        <div id="tabPanelAudit" class="tab-panel" hidden></div>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast" hidden>操作成功</div>
+  <script src="/app.js"></script>
+</body>
+</html>

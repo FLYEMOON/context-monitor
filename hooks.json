@@ -1,0 +1,25 @@
+{
+  "context-monitor-lifecycle": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/context-monitor.exe --hook SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/context-monitor.exe --hook PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/context-monitor.exe --hook Stop",
+        "timeout": 8
+      }
+    ]
+  }
+}

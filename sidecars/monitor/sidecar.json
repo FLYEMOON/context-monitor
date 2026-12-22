@@ -1,0 +1,21 @@
+{
+  "command": "../../scripts/context-monitor.exe",
+  "args": [],
+  "restart_policy": "always",
+  "display_name": "上下文监控",
+  "description": "纯 Rust 原生离线读取当前会话上下文窗口占用、生成性能（TTFT / tok/s / 思考占比）、分项构成、本地记忆库与缓存审计面板。",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "上下文监控",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "上下文监控"
+      }
+    ]
+  }
+}
